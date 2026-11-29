@@ -56,6 +56,9 @@
 
 			<ComponentGroupRef Id="ConfDefaultsComponents"/>
 			<ComponentRef Id="CreateLogFolder"/>
+
+			<!-- Manuals (PDF) -> C:\inetpub\SIPServer\Manuals -->
+			<ComponentGroupRef Id="SIPServerManuals"/>
 		</Feature>
 
 		<!-- Bundled Vosk ASR engine (small en-us model + VoskASR service). Optional, OFF by default:
@@ -316,6 +319,12 @@
 				<CreateFolder />
 				<RemoveFile Id="ClearAsrWavs" Name="*.wav" On="both" />
 			</Component>
+		</ComponentGroup>
+
+		<!-- Manuals (PDF) from the repo's Manuals folder (SIPServer with Vosk + CEDAR DNS 8D) -> [MyAppFolder]Manuals.
+		     Owned by the MSI: replaced on upgrade, removed on uninstall. -->
+		<ComponentGroup Id="SIPServerManuals" Directory="MyAppFolder" Subdirectory="Manuals">
+			<Files Include="..\Manuals\*.pdf" />
 		</ComponentGroup>
 
 		<!-- Corrected Harvest Syntax for Sounds -->

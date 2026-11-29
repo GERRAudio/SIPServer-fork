@@ -26,3 +26,8 @@ gbp.conf debian-ignore
 /libs/win32* windows debian-ignore
 /htdocs* dfsg-nonfree debian-ignore
 /w32* windows debian-ignore
+
+# Manuals: never normalize or diff
+*.docx binary
+*.pdf binary
+*.png binary

@@ -305,3 +305,9 @@ src/mod/endpoints/mod_sofia/test/sipp-based-tests
 /src/mod/endpoints/mod_aes67/aes67_api.c.bak
 /src/mod/endpoints/mod_aes67/aes67_api.c.bak.bak
 /src/mod/endpoints/mod_aes67/mod_aes67.c.bak
+
+# Manuals (docx + PDF + images are source; keep them tracked)
+!/Manuals/**
+# Office / LibreOffice lock files
+~$*
+.~lock.*#
