@@ -13,6 +13,9 @@
 	<?define LicenseHarvestDir= "..\conf\Bruce\conf\autoload_configs" ?>
 	<?define CustomSoundsHarvestDir = "..\conf\Bruce\custom" ?>
 	<?define CustomConfHarvestDir = "..\conf\Bruce\conf" ?>
+	<!-- VC++ runtime DLLs from the same toolset redist as the merge module (VSRedistDir = ...\Redist\MSVC\<ver>\MergeModules\),
+	     installed app-local next to SIPServer.exe (see VCRuntime* components). -->
+	<?define VCRuntimeCrtDir = "$(var.VSRedistDir)..\x64\Microsoft.VC143.CRT" ?>
 
 	<Package Name="IP Telephony &#13;&#10;SIPServer v$(var.SIPServerVersion)-msi v$(var.MSIVersion)"
 		   Language="1033"
@@ -426,11 +429,36 @@
 		</ComponentGroup>
 
 		<ComponentGroup  Id="HarvestedComponents" Directory="MyAppFolder">
+			<!-- Complete VC++ runtime app-local (next to SIPServer.exe, so also found by mod\*.dll and Media\bin DLLs).
+			     SIPServer.exe loads sentry.dll at start, which needs MSVCP140.dll; the System32 copies from the merge module
+			     can be lost on an upgrade (prod 30 Nov: "MSVCP140.dll was not found", SIPServer would not start).
+			     All files are one matched set from the build toolset's redist (was: old vcruntime140 14.38 / _1 14.34 only). -->
 			<Component Id="VCRuntime" Guid="E194CCDE-5D35-4284-AAC2-552A81C663E5">
-				<File Id="VCRuntime" Source="$(var.IconsEtcHarvestDir)\VCRUNTIME140.dll" KeyPath="yes" />
+				<File Id="VCRuntime" Source="$(var.VCRuntimeCrtDir)\vcruntime140.dll" KeyPath="yes" />
 			</Component>
 			<Component Id="VCRuntime1" Guid="88291E6E-2281-4F5C-805D-67A6644B5A83">
-				<File Id="VCRuntime1" Source="$(var.IconsEtcHarvestDir)\VCRUNTIME140_1.dll" KeyPath="yes" />
+				<File Id="VCRuntime1" Source="$(var.VCRuntimeCrtDir)\vcruntime140_1.dll" KeyPath="yes" />
+			</Component>
+			<Component Id="VCRuntimeThreads" Guid="3F6A2C1E-8B4D-4E7A-9C05-1D2E3F4A5B61">
+				<File Id="VCRuntimeThreads" Source="$(var.VCRuntimeCrtDir)\vcruntime140_threads.dll" KeyPath="yes" />
+			</Component>
+			<Component Id="VCRuntimeMsvcp" Guid="7B1C9D2E-4A3F-4B8E-A6D7-2E3F4A5B6C72">
+				<File Id="VCRuntimeMsvcp" Source="$(var.VCRuntimeCrtDir)\msvcp140.dll" KeyPath="yes" />
+			</Component>
+			<Component Id="VCRuntimeMsvcp1" Guid="9C2D0E3F-5B4A-4C9F-B7E8-3F4A5B6C7D83">
+				<File Id="VCRuntimeMsvcp1" Source="$(var.VCRuntimeCrtDir)\msvcp140_1.dll" KeyPath="yes" />
+			</Component>
+			<Component Id="VCRuntimeMsvcp2" Guid="AD3E1F4A-6C5B-4DA0-88F9-4A5B6C7D8E94">
+				<File Id="VCRuntimeMsvcp2" Source="$(var.VCRuntimeCrtDir)\msvcp140_2.dll" KeyPath="yes" />
+			</Component>
+			<Component Id="VCRuntimeMsvcpAtomic" Guid="BE4F2A5B-7D6C-4EB1-99A0-5B6C7D8E9FA5">
+				<File Id="VCRuntimeMsvcpAtomic" Source="$(var.VCRuntimeCrtDir)\msvcp140_atomic_wait.dll" KeyPath="yes" />
+			</Component>
+			<Component Id="VCRuntimeMsvcpCodecvt" Guid="CF5A3B6C-8E7D-4FC2-AAB1-6C7D8E9FA0B6">
+				<File Id="VCRuntimeMsvcpCodecvt" Source="$(var.VCRuntimeCrtDir)\msvcp140_codecvt_ids.dll" KeyPath="yes" />
+			</Component>
+			<Component Id="VCRuntimeConcrt" Guid="D06B4C7D-9F8E-40D3-BBC2-7D8E9FA0B1C7">
+				<File Id="VCRuntimeConcrt" Source="$(var.VCRuntimeCrtDir)\concrt140.dll" KeyPath="yes" />
 			</Component>
 			<Component Id="RenBackupFile" Guid="4BFDE8BB-EF40-4755-AF9C-18221D1D3DC4">
 				<File Id="RenBackupScript" Source="$(var.IconsEtcHarvestDir)\RenBackup.bat" KeyPath="yes" />
@@ -478,6 +506,9 @@
 				<Exclude Files="$(var.ReleaseBuildDirectoryPath)\Product Keys\license.machine-id"/>
 				<Exclude Files ="$(var.ReleaseBuildDirectoryPath)\**\VCRUNTIME140.dll"/>
 				<Exclude Files ="$(var.ReleaseBuildDirectoryPath)\**\VCRUNTIME140_1.dll"/>
+				<Exclude Files ="$(var.ReleaseBuildDirectoryPath)\**\vcruntime140_threads.dll"/>
+				<Exclude Files ="$(var.ReleaseBuildDirectoryPath)\**\msvcp140*.dll"/>
+				<Exclude Files ="$(var.ReleaseBuildDirectoryPath)\**\concrt140.dll"/>  <!-- runtime is shipped app-local by the VCRuntime* components -->
 				<Exclude Files ="$(var.ReleaseBuildDirectoryPath)\**\*.remove"/>
 				<Exclude Files ="$(var.ReleaseBuildDirectoryPath)\**\RenBackup.bat"/>
 				<Exclude Files ="$(var.ReleaseBuildDirectoryPath)\**\SvcQuery.bat"/>
