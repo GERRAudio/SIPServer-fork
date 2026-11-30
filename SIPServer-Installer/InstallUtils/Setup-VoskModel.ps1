@@ -164,12 +164,19 @@ try {
     # --- 2. Which model the service runs -------------------------------------------------------------------
     $port = $DefaultPort
     $prevModel = ''
+    # vosk_server.exe <model> <port> [idle_timeout_sec] [max_session_sec] [bind_address]. It listens on 127.0.0.1
+    # unless a bind address is given; 0.0.0.0 keeps it reachable by the dashboard's port check (as the older
+    # vosk_server.exe, which always listened on all interfaces).
+    $extraArgs = '60 0 0.0.0.0'
     if ($PrevParamsFile -and (Test-Path -LiteralPath $PrevParamsFile)) {
-        $m = [regex]::Match((Get-Content -LiteralPath $PrevParamsFile -Raw), 'AppParameters\s+REG_\w+\s+(.+?)\s+(\d+)\s*$', 'Multiline')
-        if ($m.Success) { $prevModel = $m.Groups[1].Value.Trim('"'); $port = [int]$m.Groups[2].Value }
+        $m = [regex]::Match((Get-Content -LiteralPath $PrevParamsFile -Raw), 'AppParameters\s+REG_\w+\s+(.+?)\s+(\d+)((?:[ \t]+\S+)*)[ \t\r]*$', 'Multiline')
+        if ($m.Success) {
+            $prevModel = $m.Groups[1].Value.Trim('"'); $port = [int]$m.Groups[2].Value
+            if ($m.Groups[3].Value.Trim()) { $extraArgs = $m.Groups[3].Value.Trim() }   # the site's own options are kept
+        }
         Remove-Item -LiteralPath $PrevParamsFile -Force -ErrorAction SilentlyContinue
     }
-    Write-Log "previous service model='$prevModel' port=$port"
+    Write-Log "previous service model='$prevModel' port=$port options='$extraArgs'"
 
     $useModel = $bundledModel
     if ($prevModel -and ([IO.Path]::GetFullPath($prevModel).TrimEnd('\') -ne $bundledModel)) {
@@ -182,8 +189,8 @@ try {
     } else {
         S "  Service model: $modelName (bundled)."
     }
-    & $nssm set $ServiceName AppParameters "$useModel $port" | Out-Null
-    Write-Log "nssm AppParameters='$useModel $port' (exit $LASTEXITCODE)"
+    & $nssm set $ServiceName AppParameters "$useModel $port $extraArgs" | Out-Null
+    Write-Log "nssm AppParameters='$useModel $port $extraArgs' (exit $LASTEXITCODE)"
 
     # --- 3. Start the service and check it listens -------------------------------------------------------------
     if (-not (Test-ModelComplete $useModel)) {

@@ -54,9 +54,15 @@ channel_remap_t channel_remaps[] = {
 
 void dump_pipeline(GstPipeline *pipe, const char *name)
 {
+	char *tmp;
+
+	// .dot dumps are only written when GST_DEBUG_DUMP_DOT_DIR is set: skip the name allocation otherwise
+	// (this runs on every state change, pad add and listener join/leave).
+	if (!pipe || !g_getenv("GST_DEBUG_DUMP_DOT_DIR")) return;
+
 	// GST_OBJECT_NAME borrows the name; gst_element_get_name() returns a copy that was never freed (leaked on
 	// every call: state changes, appsink add/remove, txflow, PTP switch).
-	char *tmp = g_strdup_printf("%s-%s", GST_OBJECT_NAME(pipe), name);
+	tmp = g_strdup_printf("%s-%s", GST_OBJECT_NAME(pipe), name);
 	GST_DEBUG_BIN_TO_DOT_FILE(GST_BIN(pipe), GST_DEBUG_GRAPH_SHOW_ALL, tmp);
 
 	g_free(tmp);
@@ -71,6 +77,7 @@ static gboolean bus_callback(GstBus *bus, GstMessage *msg, gpointer data)
 	case GST_MESSAGE_EOS:
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "End of stream\n");
 		gst_element_set_state(pipeline, GST_STATE_NULL);
+		g_atomic_int_set(&stream->failed, 1); // rebuilt on the next call (take_stream_channel)
 		break;
 
 	case GST_MESSAGE_ERROR: {
@@ -87,6 +94,9 @@ static gboolean bus_callback(GstBus *bus, GstMessage *msg, gpointer data)
 		g_error_free(error);
 
 		gst_element_set_state(pipeline, GST_STATE_NULL);
+		// The pipeline is dead from here on (it used to stay "active" and silent until a reloadconf):
+		// flag it so the next call on this stream rebuilds it.
+		g_atomic_int_set(&stream->failed, 1);
 		break;
 	}
 	case GST_MESSAGE_STATE_CHANGED: {
@@ -291,9 +301,18 @@ gboolean update_clock(gpointer userdata)			//is this a (critical) section?
 	gdouble r_sq;
 	GstElement *rtpdepay = NULL;
 
+	// use_ptp_clock() removes this timer and frees stream->clock from another thread: it does so holding
+	// clock_lock, so a call already dispatched here either finishes first or then finds the clock gone.
+	g_mutex_lock(&stream->clock_lock);
+	if (!stream->clock) {
+		g_mutex_unlock(&stream->clock_lock);
+		return G_SOURCE_REMOVE;
+	}
+
 	pipeline = (GstElement *)stream->pipeline;
 	rtpdepay = AL_gst_bin_get_by_name(GST_BIN(pipeline), RTP_DEPAY);
 	if (!rtpdepay) {
+		g_mutex_unlock(&stream->clock_lock);
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "rtpdepay not found in pipeline");
 		goto done_no_unlock;
 	}
@@ -318,6 +337,7 @@ gboolean update_clock(gpointer userdata)			//is this a (critical) section?
 
 	DA_gst_structure_free(stats);
 	DA_gst_object_unref(GST_OBJECT(rtpdepay));
+	g_mutex_unlock(&stream->clock_lock);
 
 done_no_unlock:
 	return G_SOURCE_CONTINUE;
@@ -377,7 +397,7 @@ gboolean add_appsink(g_stream_t *stream, guint ch_idx, gchar *session)
 	queue =  AL_gst_bin_get_by_name(GST_BIN(stream->pipeline), name);
 
 	if (queue) {
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "%s already exists in the pipeline ch: %d, session %s",
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "%s already exists in the pipeline ch: %d, session %s\n",
 						  name, ch_idx, session);
 		DA_gst_object_unref(GST_OBJECT(queue));
 		queue = NULL;
@@ -421,7 +441,9 @@ gboolean add_appsink(g_stream_t *stream, guint ch_idx, gchar *session)
 		goto done_no_unlock;
 	}
 
-	g_object_set(appsink, "emit-signals", FALSE, "sync", FALSE, "async", FALSE, "drop", TRUE, "max-buffers", 1,
+	// max-buffers 2: the threadshare queue can hand over two 20 ms buffers at once (context batching, network
+	// jitter); with room for only one, the older was dropped - an audible gap. Reads are not slowed by this.
+	g_object_set(appsink, "emit-signals", FALSE, "sync", FALSE, "async", FALSE, "drop", TRUE, "max-buffers", 2,
 				 "enable-last-sample", FALSE, NULL);
 
 	gboolean retval = gst_bin_add(GST_BIN(stream->pipeline), appsink);
@@ -621,9 +643,12 @@ gboolean remove_appsink(g_stream_t *stream, guint ch_idx, gchar *session)
 						  ch_idx, session);
 	}
 
-	// Drain pending samples from appsink BEFORE bin_remove to avoid races
+	// Drain pending samples from appsink BEFORE bin_remove to avoid races. The branch is already unlinked and
+	// flushed, so nothing new can arrive: take only what is queued (a 100 ms wait here always ran to the end,
+	// at every hangup, while holding the channel, endpoint and stream locks).
 	GstSample *sample = NULL;
-	GstClockTime timeout = 100 * GST_MSECOND; // 100ms total drain window
+	GstClockTime timeout = 0;
+	int removed = 0;
 
 	g_rec_mutex_lock(ch_mutex);
 	NAME_SESSION_ELEMENT(name, "appsink", ch_idx, session);
@@ -666,6 +691,8 @@ gboolean remove_appsink(g_stream_t *stream, guint ch_idx, gchar *session)
 	if (!gst_bin_remove(GST_BIN(stream->pipeline), queue)) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
         "Failed to remove queue from the pipeline ch: %d, session: %s", ch_idx, session);
+	} else {
+		removed++;
 	}
 	g_rec_mutex_unlock(ch_mutex);
 
@@ -679,12 +706,13 @@ gboolean remove_appsink(g_stream_t *stream, guint ch_idx, gchar *session)
 	if (!gst_bin_remove(GST_BIN(stream->pipeline), appsink_element)) { // non fatal //check mutex
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
 						  "Failed to remove appsink from the pipeline ch: %d, session: %s", ch_idx, session);
+	} else {
+		removed++;
 	}
-	g_rec_mutex_unlock(ch_mutex);		
+	g_rec_mutex_unlock(ch_mutex);
 
-	// Both queue and appsink were removed from pipeline (even if one failed, attempt was made)
-	// Decrement the counter to match the increments in add_appsink():
-	g_atomic_int_add(&stream->pipeline_elements_count, -2);
+	// Only what actually left the bin (an element still in it is counted until the pipeline goes)
+	g_atomic_int_add(&stream->pipeline_elements_count, -removed);
 
 	g_snprintf(dot_name, ELEMENT_NAME_SIZE + 10, "%s-del", name);
 	dump_pipeline(GST_PIPELINE(stream->pipeline), dot_name);			//for info only
@@ -744,13 +772,18 @@ static gboolean backup_sender_timeout_cb(gpointer userdata)
 				goto exit;
 			AL_cnt_samples(last_sample); // accounting
 
-			buffer = gst_sample_get_buffer(last_sample);	//no alloc 
+			buffer = gst_sample_get_buffer(last_sample);	//no alloc
+			if (!buffer) goto exit;
 			timestamp = GST_BUFFER_DTS_OR_PTS(buffer);
 			meta = gst_buffer_get_net_address_meta(buffer);
-			//
 
-			sock_addr = meta->addr;
-			host = g_inet_address_to_string(g_inet_socket_address_get_address (G_INET_SOCKET_ADDRESS(sock_addr))); //allocates!
+			// the sender address is only used for logging: a buffer without it must not crash the timer
+			sock_addr = meta ? meta->addr : NULL;
+			if (sock_addr && G_IS_INET_SOCKET_ADDRESS(sock_addr)) {
+				host = g_inet_address_to_string(g_inet_socket_address_get_address(G_INET_SOCKET_ADDRESS(sock_addr))); //allocates!
+			} else {
+				host = g_strdup("unknown sender");
+			}
 			/* If the buffer timestamp is after the previous callback or before the next callback
 			  we know that new buffers are arriving and so pause our Tx */
 			delta = timestamp < current_time ? current_time - timestamp : timestamp - current_time;
@@ -810,7 +843,30 @@ done_no_unlock:
 	return retval;
 }
 
+// Timer on the stream's own main context. The returned reference is kept in the stream and released with
+// destroy_source().
+static GSource *attach_stream_timeout(g_stream_t *stream, guint interval_ms, GSourceFunc func)
+{
+	GSource *src = g_timeout_source_new(interval_ms);
+	g_source_set_callback(src, func, stream, NULL);
+	g_source_attach(src, stream->context);
+	return src;
+}
 
+static gboolean quit_mainloop_cb(gpointer loop)
+{
+	g_main_loop_quit((GMainLoop *)loop);
+	return G_SOURCE_REMOVE;
+}
+
+static void destroy_source(GSource **src)
+{
+	if (src && *src) {
+		g_source_destroy(*src);
+		g_source_unref(*src);
+		*src = NULL;
+	}
+}
 
 g_stream_t *create_pipeline(pipeline_data_t *data, event_callback_t *error_cb)
 {
@@ -828,9 +884,11 @@ g_stream_t *create_pipeline(pipeline_data_t *data, event_callback_t *error_cb)
 	gboolean tx_added_to_bin = FALSE;
 
 	// init entire structure
-	g_stream_t *stream = g_new0(g_stream_t, 1);			
+	g_stream_t *stream = g_new0(g_stream_t, 1);
 	// Initialize the counter used for deallocation in stop pipeline
 	g_atomic_int_set(&stream->pipeline_elements_count, 0);
+	stream->context = g_main_context_new(); // this stream's bus watch and timers run here (see aes67_api.h)
+	g_mutex_init(&stream->clock_lock);
 
 	char fixed_name[25] = {"pipeline"};
 	char *ts_ctx = DEFAULT_CONTEXT_NAME;
@@ -1297,8 +1355,8 @@ g_stream_t *create_pipeline(pipeline_data_t *data, event_callback_t *error_cb)
 
 				/* add a timer to check for remote sender's buffers every `backup_sender_idle_wait_ms` to resumek
 				  our Tx as soon as possible once the remote Tx stops */
-				stream->backup_sender_idle_timer = g_timeout_add_full(
-					G_PRIORITY_DEFAULT, data->backup_sender_idle_wait_ms, backup_sender_timeout_cb, stream, NULL);
+				stream->backup_timer_src =
+					attach_stream_timeout(stream, data->backup_sender_idle_wait_ms, backup_sender_timeout_cb);
 			}
 		}
 		DA_gst_caps_unref(caps);
@@ -1315,6 +1373,9 @@ g_stream_t *create_pipeline(pipeline_data_t *data, event_callback_t *error_cb)
 		caps = NULL;
 		DA_NoNulling_dec_objs(udpsrc);
 		DA_NoNulling_dec_objs(fakesink);
+		// accounted for now: cleared so the exit: label does not decrement them a second time
+		udpsrc = NULL;
+		fakesink = NULL;
 
 		goto bksnd_continue;
 
@@ -1341,14 +1402,18 @@ g_stream_t *create_pipeline(pipeline_data_t *data, event_callback_t *error_cb)
 	// ---
 bksnd_continue: 
 	bus = AL_gst_pipeline_get_bus(GST_PIPELINE(pipeline));
-	stream->bus_watch_id = gst_bus_add_watch(bus, bus_callback, stream); // a bus has only one watch (a 2nd call failed)
+	// One watch per bus, attached to this stream's context (gst_bus_add_watch() would use the shared default one)
+	stream->bus_watch_src = gst_bus_create_watch(bus);
+	g_source_set_callback(stream->bus_watch_src, (GSourceFunc)bus_callback, stream, NULL);
+	g_source_attach(stream->bus_watch_src, stream->context);
 	DA_gst_object_unref(GST_OBJECT(bus));
 	bus = NULL;
 
 	stream->error_cb = error_cb;
 	stream->pipeline = GST_PIPELINE(pipeline);
-	stream->mainloop = g_main_loop_new(NULL, FALSE);
-	stream->thread = g_thread_new(pipeline_name, start_pipeline, stream);
+	stream->mainloop = g_main_loop_new(stream->context, FALSE);
+	// The thread (which sets the pipeline PLAYING) is started at the end, once the clock is chosen and
+	// pipeline_active is set: starting it here raced both (deinterleave_pad_added bails while inactive).
 	stream->sample_rate = data->sample_rate;
 
 	g_atomic_int_set(&stream->clock_sync, 0);
@@ -1359,9 +1424,14 @@ bksnd_continue:
 	if (rtp_pay) {
 		/* We have data->codec_ms of latency in the audiointerleave, so add that in */
 		/* FIXME: we should be cleverer and apply the pipeline latency as computed instead */
+		// A negative total (large negative rtp-ts-offset) is clamped to 0: converting it to an unsigned value was
+		// undefined. RTP timestamps wrap at 2^32 (G_MAXUINT32 + 1), not at G_MAXUINT32.
+		double offset_ms = data->codec_ms + data->rtp_ts_offset;
+		if (offset_ms < 0) offset_ms = 0;
 		g_object_set(rtp_pay, "timestamp-offset",
-					 gst_util_uint64_scale_int((data->codec_ms + data->rtp_ts_offset) * GST_MSECOND, data->sample_rate,
-											   GST_SECOND) % G_MAXUINT32, NULL);
+					 (guint)(gst_util_uint64_scale_int((guint64)(offset_ms * GST_MSECOND), data->sample_rate, GST_SECOND) %
+							 ((guint64)G_MAXUINT32 + 1)),
+					 NULL);
 	}
 
 	if (rtpdepay && data->synthetic_ptp) {
@@ -1371,8 +1441,7 @@ bksnd_continue:
 		}
 		stream->clock = AL_g_object_new_clock(GST_TYPE_SYSTEM_CLOCK, "name", "SyntheticPtpClock", NULL);
 
-		stream->cb_rx_stats_id =
-			g_timeout_add_full(G_PRIORITY_DEFAULT, SYNTHETIC_CLOCK_INTERVAL_MS, update_clock, stream, NULL);
+		stream->rx_stats_src = attach_stream_timeout(stream, SYNTHETIC_CLOCK_INTERVAL_MS, update_clock);
 		/* We'll set the pipeline clock once it's synced */
 	} else {
 		if (stream->clock) {
@@ -1380,6 +1449,7 @@ bksnd_continue:
 			stream->clock = NULL;
 		}
 		gst_pipeline_use_clock(GST_PIPELINE(pipeline), data->clock);
+		stream->ptp_clock_in_use = data->clock; // a later PTP (re)sync on this same clock needs no restart
 		g_atomic_int_set(&stream->clock_sync, 1);
 	}
 
@@ -1411,9 +1481,15 @@ error:
 		} else {
 			DA_NoNulling_dec_objs(GST_OBJECT(stream->clock)); // accounting
 		}
-		teardown_mainloop(stream->mainloop);							   // added - check
-		if (stream->mainloop != NULL) g_main_loop_unref(stream->mainloop); // added - check
-		if (stream->thread != NULL) g_thread_join(stream->thread);		   // added - check
+		// The thread is only started on success, so no callback can be running. The backup sender timer may
+		// already be attached (it is added before the PAUSED state change that can fail): it held a pointer to
+		// the stream freed below.
+		destroy_source(&stream->backup_timer_src);
+		destroy_source(&stream->bus_watch_src);
+		destroy_source(&stream->rx_stats_src);
+		if (stream->mainloop) g_main_loop_unref(stream->mainloop);
+		if (stream->context) g_main_context_unref(stream->context);
+		g_mutex_clear(&stream->clock_lock);
 		g_free(stream);			//not counted
 		stream = NULL;
 	}
@@ -1428,36 +1504,40 @@ exit:
 	DA_NoNulling_dec_objs(udpsrc);
 	DA_NoNulling_dec_objs(fakesink);
 	g_atomic_int_set(&stream->pipeline_active, 1); // Mark as active
+	// Last: the thread sets the pipeline PLAYING and runs this stream's main loop
+	stream->thread = g_thread_new(pipeline_name, start_pipeline, stream);
 	return stream;
 }
 
 
 void use_ptp_clock(g_stream_t *stream, GstClock *ptp_clock)		//locked by caller
 {
-	if (!stream|| !g_atomic_int_get(&stream->pipeline_active)) { 
+	if (!stream|| !g_atomic_int_get(&stream->pipeline_active)) {
 		goto error;
 	}
 
+	// Already running on this PTP clock (a re-sync after a short loss of sync): restarting the pipeline would
+	// only drop audio on every stream.
+	if (stream->ptp_clock_in_use == ptp_clock) goto error;
 
 	g_atomic_int_set(&stream->clock_sync, 0);
 	gst_element_set_state(GST_ELEMENT(stream->pipeline), GST_STATE_READY);
 
-	/* cb_rx_stats_id will be non zero only when
-	Rx is operational and pipeline clock is not ptp*/
-	if (stream->cb_rx_stats_id) {
-		g_source_remove(stream->cb_rx_stats_id);
-		stream->cb_rx_stats_id = 0;
-	}
-
+	/* rx_stats_src is set only when Rx is operational and the pipeline clock is not ptp.
+	   Under clock_lock: update_clock() may be running on the stream's own thread right now. */
+	g_mutex_lock(&stream->clock_lock);
+	destroy_source(&stream->rx_stats_src);
 	if (stream->clock) { // not counted: already uncounted at create_pipeline exit
 		gst_object_unref(GST_OBJECT(stream->clock));
 		stream->clock = NULL;
 	}
- 
-	gst_pipeline_use_clock(GST_PIPELINE(stream->pipeline), ptp_clock);		
-	gst_pipeline_set_clock(GST_PIPELINE(stream->pipeline), ptp_clock);		
-	gst_element_set_state(GST_ELEMENT(stream->pipeline), GST_STATE_PLAYING);	
+	g_mutex_unlock(&stream->clock_lock);
+
+	gst_pipeline_use_clock(GST_PIPELINE(stream->pipeline), ptp_clock);
+	gst_pipeline_set_clock(GST_PIPELINE(stream->pipeline), ptp_clock);
+	gst_element_set_state(GST_ELEMENT(stream->pipeline), GST_STATE_PLAYING);
 	dump_pipeline(stream->pipeline, "ptp-clock-switch");
+	stream->ptp_clock_in_use = ptp_clock;
 	g_atomic_int_set(&stream->clock_sync, 1);
 
 
@@ -1468,10 +1548,12 @@ error:
 void *start_pipeline(void *data)
 {
 	g_stream_t *stream = (g_stream_t *)data;
+	g_main_context_push_thread_default(stream->context);
 	gst_element_set_state(GST_ELEMENT(stream->pipeline), GST_STATE_PLAYING);
 
 	dump_pipeline(stream->pipeline, "start-pipeline");
 	start_mainloop(stream->mainloop);
+	g_main_context_pop_thread_default(stream->context);
 	return NULL;
 }
 
@@ -1538,14 +1620,26 @@ void stop_pipeline(g_stream_t *stream)
 	// Give active threads time to see flag and exit cleanly
 	g_usleep(100000); // 100ms should be sufficient (pull timeout is 10ms)
 
-	// STOP ALL TIMERS/SOURCES FIRST (atomic)
-	gint timer_id = g_atomic_int_exchange_and_add(&stream->backup_sender_idle_timer, 0);
-	if (timer_id > 0) {
-		g_source_remove(timer_id);
-		g_atomic_int_set(&stream->backup_sender_idle_timer, 0);
+	// STOP THE STREAM'S MAIN LOOP FIRST: its thread runs the bus watch and the timers (update_clock,
+	// backup_sender_timeout_cb). Once it is joined none of them can be running, so the sources, the clock and
+	// the stream can be freed safely (g_source_remove() never waited for a callback already in progress).
+	if (stream->mainloop) {
+		// g_main_loop_quit() alone is lost if the thread has not entered g_main_loop_run() yet (run resets the
+		// flag), and the join below would then hang: also queue the quit on the loop's own context.
+		GSource *quit_src = g_idle_source_new();
+		g_source_set_callback(quit_src, quit_mainloop_cb, stream->mainloop, NULL);
+		g_source_attach(quit_src, stream->context);
+		g_source_unref(quit_src);
+		g_main_loop_quit(stream->mainloop);
+	}
+	if (stream->thread != NULL) {
+		g_thread_join(stream->thread);
+		stream->thread = NULL;
 	}
 
-	if (stream->bus_watch_id > 0) {
+	destroy_source(&stream->backup_timer_src);
+	destroy_source(&stream->rx_stats_src);
+	if (stream->bus_watch_src) {
 		// Drain all pending messages first
 		GstBus *bus = gst_pipeline_get_bus(GST_PIPELINE(stream->pipeline));
 		if (bus) {
@@ -1555,13 +1649,7 @@ void stop_pipeline(g_stream_t *stream)
 			}
 			gst_object_unref(bus);
 		}
-		g_source_remove(stream->bus_watch_id);
-		stream->bus_watch_id = 0;
-	}
-
-	if (stream->cb_rx_stats_id > 0) {
-		g_source_remove(stream->cb_rx_stats_id);
-		stream->cb_rx_stats_id = 0;
+		destroy_source(&stream->bus_watch_src);
 	}
 
 	// DISCONNECT SIGNALS BEFORE NULL STATE (CRITICAL - elements still exist)
@@ -1587,12 +1675,13 @@ void stop_pipeline(g_stream_t *stream)
 	}
 
 
-	// Account for elements that will be freed when pipeline is destroyed:
+	// Diagnostic only. These elements were already taken off g_alloc_counts.objs when the bin took them over
+	// (create_pipeline's exit paths, add_appsink): subtracting them again here drove 'objs' negative on every
+	// stream stop / reload.
 	int remaining = g_atomic_int_get(&stream->pipeline_elements_count);
 	if (remaining > 0) {
-		g_alloc_counts.objs -= remaining;
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG,
-						  "Accounted for %d elements that will be destroyed with pipeline\n", remaining);
+						  "%d elements will be destroyed with the pipeline\n", remaining);
 	} else if (remaining < 0) {
 		// This indicates a bug: more removes than adds
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
@@ -1647,8 +1736,8 @@ void stop_pipeline(g_stream_t *stream)
 			// Force EOS first
 			gst_app_sink_set_emit_signals(GST_APP_SINK(element), FALSE);
 
-			// Aggressive drain with timeout
-			while ((sample = gst_app_sink_try_pull_sample(GST_APP_SINK(element), 50 * GST_MSECOND))) {
+			// Drain what is queued (no wait: a 50 ms timeout per appsink only slowed every stop/reload down)
+			while ((sample = gst_app_sink_try_pull_sample(GST_APP_SINK(element), 0))) {
 				AL_cnt_samples(sample); // accounting: freed with DA_ below
 				DA_gst_sample_unref(sample);
 				drained++;
@@ -1690,12 +1779,16 @@ void stop_pipeline(g_stream_t *stream)
 		stream->clock = NULL;
 	}
 
-	// MAINLOOP + THREADS
-	teardown_mainloop(stream->mainloop);
-	if (stream->thread != NULL) {
-		g_thread_join(stream->thread);
-		stream->thread = NULL;
+	// MAINLOOP + CONTEXT (the thread was joined at the top)
+	if (stream->mainloop) {
+		g_main_loop_unref(stream->mainloop);
+		stream->mainloop = NULL;
 	}
+	if (stream->context) {
+		g_main_context_unref(stream->context);
+		stream->context = NULL;
+	}
+	g_mutex_clear(&stream->clock_lock);
 
 	// MUTEX CLEANUP 
 	for (int i = 0; i < MAX_IO_CHANNELS; i++) {
@@ -1745,6 +1838,7 @@ error:
 
 void teardown_mainloop(GMainLoop *mainloop)
 {
+	if (!mainloop) return;
 	g_main_loop_quit(mainloop);
 	g_main_loop_unref(mainloop);
 }
@@ -2045,40 +2139,6 @@ error:
 
 
 
-
-void drop_input_buffers(gboolean drop, g_stream_t *stream, guint32 ch_idx)
-{
-	GstElement *valve = NULL;
-	if (!stream || ch_idx >= MAX_IO_CHANNELS 
-		|| !g_atomic_int_get(&stream->pipeline_active)) { 
-		goto error; 
-	}
-
-	gchar name[ELEMENT_NAME_SIZE];
-
-	// PER-CHANNEL lock (critical)
-	GRecMutex *ch_mutex = &stream->appsrc_mutexes[ch_idx];
-	g_rec_mutex_lock(ch_mutex);
-	NAME_ELEMENT(name, "valve", ch_idx);
-
-	valve = AL_gst_bin_get_by_name(GST_BIN(stream->pipeline), name); // increases ref count check 
-
-	if (!valve ) {
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to get valve element in the pipeline\n");
-		goto exit;
-	}
-
-	g_object_set(valve, "drop", drop, NULL);
-	g_snprintf(name, 2*STR_SIZE, "drop-ch%d-%d", ch_idx, drop);		//check increased string size
-
-	dump_pipeline(stream->pipeline, name);
-	//fall thru
-exit: 
-	DA_gst_object_unref(GST_OBJECT(valve));		//check 
-	g_rec_mutex_unlock(ch_mutex);
-error:
-	return;
-}
 
 //caller must free returned string!!
 gchar *get_rtp_stats(g_stream_t *stream)

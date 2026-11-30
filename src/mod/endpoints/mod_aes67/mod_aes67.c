@@ -74,6 +74,7 @@ SWITCH_MODULE_RUNTIME_FUNCTION(mod_aes67_runtime);
 SWITCH_MODULE_DEFINITION(mod_aes67, mod_aes67_load, mod_aes67_shutdown, mod_aes67_runtime);
 
 static switch_memory_pool_t *module_pool = NULL;
+static switch_codec_t *cng_codec_alloc = NULL; // the allocation behind cng_frame.codec, freed at shutdown
 switch_endpoint_interface_t *aes67_endpoint_interface;
 
 #define SAMPLE_TYPE gint16
@@ -208,6 +209,9 @@ struct private_object {
 	switch_frame_t hold_frame;
 	unsigned char holdbuf[SWITCH_RECOMMENDED_BUFFER_SIZE];
 	audio_endpoint_t *audio_endpoint;
+	/*! 1 while this session is counted in audio_endpoint->active_listen_sessions (it has, or had before a
+	 *  stream rebuild, a tee->queue->appsink branch). Protected by audio_endpoint->mutex. */
+	int listening;
 	struct private_object *next;
 	float average_level_rx;
 	float average_level_tx;
@@ -354,7 +358,6 @@ static switch_status_t destroy_audio_stream(udp_sock_t *indev, udp_sock_t *outde
 static switch_status_t destroy_actual_stream(audio_stream_t *stream);
 static void destroy_audio_streams();
 static void destroy_shared_audio_streams();
-static void deep_destroy_shared_audio_streams();
 static switch_status_t validate_main_audio_stream();
 
 static switch_status_t load_config(void);
@@ -432,8 +435,9 @@ static switch_status_t channel_on_routing(switch_core_session_t *session)
 				switch_mutex_lock(tech_pvt->audio_endpoint->mutex);
 				STREAM_READER_LOCK(tech_pvt->audio_endpoint->in_stream);
 
-				if (add_appsink(tech_pvt->audio_endpoint->in_stream->stream, tech_pvt->audio_endpoint->inchan,
-								session_id)) {
+				if (!tech_pvt->listening && add_appsink(tech_pvt->audio_endpoint->in_stream->stream,
+														tech_pvt->audio_endpoint->inchan, session_id)) {
+					tech_pvt->listening = 1;
 					tech_pvt->audio_endpoint->active_listen_sessions++;
 				}
 
@@ -606,65 +610,6 @@ static void destroy_shared_audio_streams()
 	switch_mutex_unlock(aes67_globals.sh_shtreams_lock);
 	g_atomic_int_set(&aes67_globals.destroying_streams, 0); 
 }
-
-static void deep_destroy_shared_audio_streams()
-{
-	switch_hash_index_t *hi;
-	shared_audio_stream_t *stream;
-
-	g_atomic_int_set(&aes67_globals.destroying_streams, 1); 
-
-	switch_mutex_lock(aes67_globals.sh_shtreams_lock);
-
-	const void *key;
-	for (hi = switch_core_hash_first(aes67_globals.sh_streams); hi; hi = switch_core_hash_next(&hi)) {
-		switch_core_hash_this(hi, &key, NULL, (void **)&stream);
-
-		// Not clearing pipeline_active here: stop_pipeline() (via free_shared_audio_stream) does it, and skips
-		// the teardown entirely if it finds it already cleared. Readers use STREAM_READER_TRYLOCK, which fails
-		// while 'reloading' is set, so set that instead to let I/O threads back off.
-		g_atomic_int_set(&stream->reloading, 1);
-		g_usleep(100000); // 100ms
-
-		// Try to acquire lock with timeout using trylock
-		int retries = 20; // 2 seconds total
-		gboolean got_lock = FALSE;
-		while (retries-- > 0) {
-			if (g_rw_lock_writer_trylock(&stream->rwlock)) {
-				got_lock = TRUE;
-				g_rw_lock_writer_unlock(&stream->rwlock); // release before free_shared_audio_stream re-acquires
-				break;
-			}
-			g_usleep(100000);
-		}
-
-		if (got_lock) {
-			free_shared_audio_stream(stream); // acquires lock internally
-		} else {
-			// Couldn't get lock - force cleanup anyway
-			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
-							  "Stream %s locked during shutdown - forcing cleanup\n", stream->name);
-			// Aggressive flag setting
-			g_atomic_int_set(&stream->reloading, 1);
-			// Wait a bit more
-			g_usleep(200000);
-			// Force cleanup without lock (we're shutting down anyway)
-			if (stream->stream) {
-				stop_pipeline(stream->stream); // clears pipeline_active itself (see clear_shared_audio_stream)
-				stream->stream = NULL;
-			}
-			switch_safe_free(stream->indev);
-			switch_safe_free(stream->outdev);
-			switch_safe_free(stream);
-		}
-	}
-	switch_mutex_unlock(aes67_globals.sh_shtreams_lock);
-	g_atomic_int_set(&aes67_globals.destroying_streams, 0);
-}
-
-
-
-
 
 static switch_status_t validate_main_audio_stream()
 {
@@ -899,12 +844,16 @@ static switch_status_t channel_on_hangup(switch_core_session_t *session)
 
 		switch_mutex_lock(endpoint->mutex);
 
-		if (endpoint->in_stream) {
-			STREAM_READER_LOCK(endpoint->in_stream);
-			if (remove_appsink(endpoint->in_stream->stream, endpoint->inchan, session_id)) {
-				endpoint->active_listen_sessions--;
+		// Counted by the 'listening' flag, not by remove_appsink()'s result: after a stream rebuild (reloadconf,
+		// pipeline error) the branch can be gone already, and the endpoint then stayed BUSY forever.
+		if (tech_pvt->listening) {
+			if (endpoint->in_stream) {
+				STREAM_READER_LOCK(endpoint->in_stream);
+				remove_appsink(endpoint->in_stream->stream, endpoint->inchan, session_id);
+				STREAM_READER_UNLOCK(endpoint->in_stream);
 			}
-			STREAM_READER_UNLOCK(endpoint->in_stream);
+			if (endpoint->active_listen_sessions > 0) endpoint->active_listen_sessions--;
+			tech_pvt->listening = 0;
 		}
 
 		if (endpoint->active_listen_sessions == 0 && endpoint->in_stream) {
@@ -922,8 +871,10 @@ static switch_status_t channel_on_hangup(switch_core_session_t *session)
 		switch_mutex_unlock(endpoint->mutex);
 	}
 
+	// call_hash is shared with add_pvt(), link_rx_stream() and endpoint_in_use(): always under pvt_lock
+	switch_mutex_lock(aes67_globals.pvt_lock);
 	switch_core_hash_delete(aes67_globals.call_hash, tech_pvt->call_id);
-
+	switch_mutex_unlock(aes67_globals.pvt_lock);
 
 	switch_clear_flag_locked(tech_pvt, TFLAG_IO);
 	switch_set_flag_locked(tech_pvt, TFLAG_HUP);
@@ -956,12 +907,14 @@ static switch_status_t channel_kill_channel(switch_core_session_t *session, int 
 	case SWITCH_SIG_KILL:
 		switch_set_flag_locked(tech_pvt, TFLAG_HUP);
 		switch_channel_hangup(channel, SWITCH_CAUSE_NORMAL_CLEARING);
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "%s CHANNEL KILL, sig %d\n",
+						  switch_channel_get_name(channel), sig);
 		break;
 	default:
+		// SWITCH_SIG_BREAK (3) etc.: sent by the core whenever something is queued on the session (e.g. the
+		// BeltpackMessages beep every 1.5 s) - nothing to do, and logging it filled half the log.
 		break;
 	}
-	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "%s CHANNEL KILL, sig %d\n",
-					  switch_channel_get_name(channel), sig);
 
 	return SWITCH_STATUS_SUCCESS;
 error:
@@ -986,13 +939,16 @@ static switch_status_t channel_on_exchange_media(switch_core_session_t *session)
 		switch_snprintf(session_id, SESSION_ID_LEN, "%llu", switch_core_session_get_id(session));
 
 		switch_mutex_lock(tech_pvt->audio_endpoint->mutex);
-		STREAM_READER_LOCK(tech_pvt->audio_endpoint->in_stream);
-
-		if (add_appsink(tech_pvt->audio_endpoint->in_stream->stream, tech_pvt->audio_endpoint->inchan, session_id)) {
-			tech_pvt->audio_endpoint->active_listen_sessions++;
+		// Usually already linked in channel_on_routing(): then nothing to do (no second add_appsink attempt)
+		if (!tech_pvt->listening) {
+			STREAM_READER_LOCK(tech_pvt->audio_endpoint->in_stream);
+			if (add_appsink(tech_pvt->audio_endpoint->in_stream->stream, tech_pvt->audio_endpoint->inchan,
+							session_id)) {
+				tech_pvt->listening = 1;
+				tech_pvt->audio_endpoint->active_listen_sessions++;
+			}
+			STREAM_READER_UNLOCK(tech_pvt->audio_endpoint->in_stream);
 		}
-
-		STREAM_READER_UNLOCK(tech_pvt->audio_endpoint->in_stream);
 		switch_mutex_unlock(tech_pvt->audio_endpoint->mutex);
 	}
 
@@ -1044,7 +1000,9 @@ static switch_status_t channel_endpoint_read(private_t *tech_pvt, switch_frame_t
 							 endpoint->inchan, &tech_pvt->read_timer, session_id);
 		STREAM_READER_UNLOCK(endpoint->in_stream);
 	} else {
-		// Pipeline is being reset, feed some silence
+		// Pipeline is being reset, feed some silence - at the frame rate: returning at once made every
+		// listening session spin a CPU core (and run ahead of real time) for the whole reload
+		switch_core_timer_next(&tech_pvt->read_timer);
 		bytes = STREAM_SAMPLES_PER_PACKET(endpoint->in_stream) * 2;
 		memset(tech_pvt->read_frame.data, 0, bytes);
 	}
@@ -1086,8 +1044,8 @@ static void update_level(private_t *tech_pvt, switch_frame_t *frame, uint8_t rx)
 
 	// Fire an event when hitting the per-second rate
 	// we only fire a single event for both rx/tx and do it on the rx cycle for simplicity
-	samples = tech_pvt ? tech_pvt->read_codec.implementation->actual_samples_per_second
-					   : aes67_globals.read_codec.implementation->actual_samples_per_second;
+	if (!tech_pvt->read_codec.implementation) return;
+	samples = tech_pvt->read_codec.implementation->actual_samples_per_second;
 
 	if (scount >= samples) {
 		if (rx) {
@@ -1371,6 +1329,19 @@ static int take_stream_channel(shared_audio_stream_t *stream, int index, int inp
 
 	switch_mutex_lock(stream->mutex);
 
+	// A pipeline that hit an ERROR/EOS is set to NULL state by bus_callback() and stays dead (silent) until
+	// rebuilt; the calls on it were hung up by error_callback(). Rebuild it for this new call.
+	if (stream->stream && g_atomic_int_get(&stream->stream->failed) && !g_atomic_int_get(&stream->reloading)) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Stream %s failed earlier, rebuilding it\n",
+						  stream->name);
+		g_atomic_int_set(&stream->reloading, 1);
+		STREAM_WRITER_LOCK(stream);
+		clear_shared_audio_stream(stream);
+		create_shared_audio_stream(stream);
+		g_atomic_int_set(&stream->reloading, 0);
+		STREAM_WRITER_UNLOCK(stream);
+	}
+
 	if (!stream->stream && create_shared_audio_stream(stream)) {
 		rc = -1;
 		goto done;
@@ -1418,9 +1389,9 @@ static void init_pvt_level(private_t *tech_pvt)
 	// Init audio level weight factors
 	// FIXME: Have to adjust this if we decide on a different avg window
 	float window = 1000.0f; // window in ms
-	uint32_t samples = tech_pvt ? tech_pvt->read_codec.implementation->actual_samples_per_second
-								: aes67_globals.read_codec.implementation->actual_samples_per_second;
-	if (tech_pvt == NULL) return;
+	uint32_t samples;
+	if (tech_pvt == NULL || !tech_pvt->read_codec.implementation) return;
+	samples = tech_pvt->read_codec.implementation->actual_samples_per_second;
 	tech_pvt->new_value_weight = 1.0f / ((float)samples * (window / 1000.0f));
 	tech_pvt->old_value_weight = 1.0f - tech_pvt->new_value_weight;
 }
@@ -1435,7 +1406,6 @@ static switch_call_cause_t channel_outgoing_channel(switch_core_session_t *sessi
 {
 	/// check need for mutex throughout here
 	char name[128];
-	const char *id = NULL;
 	private_t *tech_pvt = NULL;
 	switch_channel_t *channel = NULL;
 	switch_caller_profile_t *caller_profile = NULL;
@@ -1485,7 +1455,8 @@ static switch_call_cause_t channel_outgoing_channel(switch_core_session_t *sessi
 			goto error;
 		}
 		endpoint_name++;
-		endpoint = switch_core_hash_find(aes67_globals.endpoints, endpoint_name);
+		// the endpoints hash is changed by reloadconf (load_endpoints, under sh_shtreams_lock)
+		endpoint = switch_core_hash_find_locked(aes67_globals.endpoints, endpoint_name, aes67_globals.sh_shtreams_lock);
 		if (!endpoint) {
 			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(*new_session), SWITCH_LOG_CRIT, "Invalid aes67 endpoint %s\n",
 							  endpoint_name);
@@ -1522,8 +1493,10 @@ static switch_call_cause_t channel_outgoing_channel(switch_core_session_t *sessi
 												 : STREAM_SAMPLES_PER_PACKET(endpoint->out_stream);
 		sample_rate = endpoint->in_stream ? endpoint->in_stream->sample_rate : endpoint->out_stream->sample_rate;
 
+		// Timers from the session's pool: the soft timer allocates its private data from the pool it is given,
+		// and module_pool is only freed at unload (it grew with every call)
 		if (switch_core_timer_init(&tech_pvt->read_timer, aes67_globals.timer_name, codec_ms, samples_per_packet,
-								   module_pool) != SWITCH_STATUS_SUCCESS) {
+								   switch_core_session_get_pool(*new_session)) != SWITCH_STATUS_SUCCESS) {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "failed to setup read timer for endpoint '%s'!\n",
 							  endpoint->name);
 			goto error;
@@ -1531,7 +1504,7 @@ static switch_call_cause_t channel_outgoing_channel(switch_core_session_t *sessi
 
 		/* The write timer must be setup regardless */
 		if (switch_core_timer_init(&tech_pvt->write_timer, aes67_globals.timer_name, codec_ms, samples_per_packet,
-								   module_pool) != SWITCH_STATUS_SUCCESS) {
+								   switch_core_session_get_pool(*new_session)) != SWITCH_STATUS_SUCCESS) {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "failed to setup write timer for endpoint '%s'!\n",
 							  endpoint->name);
 			goto error;
@@ -1574,12 +1547,13 @@ static switch_call_cause_t channel_outgoing_channel(switch_core_session_t *sessi
 		endpoint_locked = FALSE; // check placement
 		switch_mutex_unlock(endpoint->mutex);
 	} else {
-		id = !zstr(outbound_profile->caller_id_number) ? outbound_profile->caller_id_number : "na";
-		switch_snprintf(name, sizeof(name), "aes67/%s", id);
-		// switch_set_flag(tech_pvt, TFLAG_AUTO_ANSWER);
-		if (outbound_profile->destination_number && !strcasecmp(outbound_profile->destination_number, "auto_answer")) {
-			switch_set_flag(tech_pvt, TFLAG_AUTO_ANSWER);
-		}
+		// Only aes67/endpoint[s]/<name> is supported. The older single-stream path (aes67/<x>, aes67/auto_answer)
+		// has no stream configured on these systems and crashed on the uninitialised session codec
+		// (init_pvt_level/update_level), so it is refused here.
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(*new_session), SWITCH_LOG_ERROR,
+						  "Unsupported aes67 destination '%s': use aes67/endpoints/<endpoint name>\n",
+						  outbound_profile->destination_number ? outbound_profile->destination_number : "");
+		goto error;
 	}
 	switch_channel_set_name(channel, name);
 	caller_profile = switch_caller_profile_clone(*new_session, outbound_profile);
@@ -1764,7 +1738,8 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_aes67_load)
 	aes67_globals.cng_frame.data = aes67_globals.cngbuf;
 	aes67_globals.cng_frame.buflen = sizeof(aes67_globals.cngbuf);
 	switch_set_flag((&aes67_globals.cng_frame), SFF_CNG);
-	switch_malloc(aes67_globals.cng_frame.codec, sizeof(switch_codec_t));
+	switch_zmalloc(aes67_globals.cng_frame.codec, sizeof(switch_codec_t));
+	cng_codec_alloc = aes67_globals.cng_frame.codec; // freed at shutdown (cng_frame.codec itself can be repointed)
 	// hardcode to Raw 16bit
 	if (switch_core_codec_init(aes67_globals.cng_frame.codec, "L16", NULL, NULL, aes67_globals.sample_rate, aes67_globals.codec_ms, 1,
 							   SWITCH_CODEC_FLAG_ENCODE | SWITCH_CODEC_FLAG_DECODE, NULL,
@@ -1775,11 +1750,12 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_aes67_load)
 
 	if ((status = load_config()) != SWITCH_STATUS_SUCCESS) { return status; }
 
+	// indev/outdev only exist when rx-/tx- settings are configured (they crashed the load when absent)
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Input : %s:%d, Output : %s:%d, Sample Rate: %d MS: %d\n",
-		aes67_globals.indev->ip_addr, 
-		aes67_globals.indev->port, 
-		aes67_globals.outdev->ip_addr, 
-		aes67_globals.outdev->port,
+		aes67_globals.indev ? aes67_globals.indev->ip_addr : "(none)",
+		aes67_globals.indev ? aes67_globals.indev->port : 0,
+		aes67_globals.outdev ? aes67_globals.outdev->ip_addr : "(none)",
+		aes67_globals.outdev ? aes67_globals.outdev->port : 0,
 		aes67_globals.sample_rate, aes67_globals.codec_ms);
 
 	if (switch_event_reserve_subclass(MY_EVENT_RINGING) != SWITCH_STATUS_SUCCESS) {
@@ -1909,33 +1885,62 @@ static gboolean ptp_stats_cb(guint8 d, const GstStructure *stats, gpointer user_
 static void link_rx_stream(shared_audio_stream_t *stream)
 {
 	switch_hash_index_t *hi;
+	switch_core_session_t **sessions = NULL;
+	int count = 0, cap = 0, i;
 
+	// 1. Under pvt_lock (call_hash changes concurrently), collect the sessions on this stream and read-lock
+	//    them so they stay valid. The stream locks are NOT taken while pvt_lock is held: error_callback() takes
+	//    pvt_lock on a stream thread that a rebuild may be joining while it holds the stream's writer lock.
+	switch_mutex_lock(aes67_globals.pvt_lock);
 	for (hi = switch_core_hash_first(aes67_globals.call_hash); hi; hi = switch_core_hash_next(&hi)) {
 		const void *var;
 		void *val;
-		private_t *tech_pvt;
+		private_t *tp;
 
 		switch_core_hash_this(hi, &var, NULL, &val);
-		tech_pvt = val;
+		tp = val;
+		if (!tp || !tp->audio_endpoint || tp->audio_endpoint->in_stream != stream) continue;
+		if (count == cap) {
+			switch_core_session_t **grown = realloc(sessions, sizeof(*sessions) * (cap ? cap * 2 : 32));
+			if (!grown) break;
+			sessions = grown;
+			cap = cap ? cap * 2 : 32;
+		}
+		if (switch_core_session_read_lock(tp->session) == SWITCH_STATUS_SUCCESS) sessions[count++] = tp->session;
+	}
+	switch_mutex_unlock(aes67_globals.pvt_lock);
 
-		if (tech_pvt->audio_endpoint && (tech_pvt->audio_endpoint->in_stream == stream)) {
-			switch_channel_t *ch = switch_core_session_get_channel(tech_pvt->session);
+	// 2. Re-attach each one (endpoint->mutex -> stream reader lock, as everywhere else)
+	for (i = 0; i < count; i++) {
+		private_t *tech_pvt = switch_core_session_get_private(sessions[i]);
+		audio_endpoint_t *ep = tech_pvt ? tech_pvt->audio_endpoint : NULL;
+
+		if (ep) {
+			switch_channel_t *ch = switch_core_session_get_channel(sessions[i]);
 			switch_channel_callstate_t state = switch_channel_get_callstate(ch);
 			char session_id[SESSION_ID_LEN];
-			switch_snprintf(session_id, SESSION_ID_LEN, "%llu", switch_core_session_get_id(tech_pvt->session));
+			switch_snprintf(session_id, SESSION_ID_LEN, "%llu", switch_core_session_get_id(sessions[i]));
 
-			switch_mutex_lock(tech_pvt->audio_endpoint->mutex);
-			if (state == CCS_ACTIVE) {
-				STREAM_READER_LOCK(tech_pvt->audio_endpoint->in_stream); // added check
-				if (add_appsink(tech_pvt->audio_endpoint->in_stream->stream, tech_pvt->audio_endpoint->inchan,
-								session_id)) {
-					tech_pvt->audio_endpoint->active_listen_sessions++;
+			switch_mutex_lock(ep->mutex);
+			// re-check under the endpoint lock: a hangup clears audio_endpoint under it
+			if (tech_pvt->audio_endpoint == ep && ep->in_stream == stream) {
+				// Sessions that were listening on the old pipeline get their branch back (already counted: no
+				// increment - counting them again left the endpoint BUSY forever); active ones that were not
+				// yet listening are linked and counted as before.
+				if (tech_pvt->listening || state == CCS_ACTIVE) {
+					STREAM_READER_LOCK(stream);
+					if (add_appsink(stream->stream, ep->inchan, session_id) && !tech_pvt->listening) {
+						tech_pvt->listening = 1;
+						ep->active_listen_sessions++;
+					}
+					STREAM_READER_UNLOCK(stream);
 				}
-				STREAM_READER_UNLOCK(tech_pvt->audio_endpoint->in_stream); // added check
 			}
-			switch_mutex_unlock(tech_pvt->audio_endpoint->mutex);
+			switch_mutex_unlock(ep->mutex);
 		}
+		switch_core_session_rwunlock(sessions[i]);
 	}
+	switch_safe_free(sessions);
 }
 
 static switch_bool_t stream_compare(shared_audio_stream_t *current, shared_audio_stream_t *new)
@@ -2037,6 +2042,27 @@ static switch_bool_t stream_compare(shared_audio_stream_t *current, shared_audio
 		strcpy(current->rtp_iface, new->rtp_iface);
 		stream_changed = TRUE;
 	}
+
+	// These were not compared before, so a reloadconf silently ignored changes to them
+	if (strcmp(current->ts_context_name, new->ts_context_name)) {
+		strcpy(current->ts_context_name, new->ts_context_name);
+		stream_changed = TRUE;
+	}
+
+	if (current->is_backup_sender != new->is_backup_sender) {
+		current->is_backup_sender = new->is_backup_sender;
+		stream_changed = TRUE;
+	}
+
+	if (current->backup_sender_idle_wait_ms != new->backup_sender_idle_wait_ms) {
+		current->backup_sender_idle_wait_ms = new->backup_sender_idle_wait_ms;
+		if (current->is_backup_sender) stream_changed = TRUE;
+	}
+
+	// Only read when a call is set up: takes effect without rebuilding the pipeline
+	current->multiple_listen = new->multiple_listen;
+
+	// txflow is not compared: txflow-on-start applies at start only, and 'aes67 txflow' changes it at run time
 	STREAM_WRITER_UNLOCK(current); /// check if required
 	return stream_changed;
 }
@@ -2072,7 +2098,10 @@ void clock_synced_cb(GstClock *ptp_clock, gboolean synced, void *data)
 		switch_core_hash_this(hi, &var, NULL, &val);
 		s = val;
 		STREAM_WRITER_LOCK(s);
-		use_ptp_clock(s->stream, ptp_clock);
+		// Per stream too: a stream rebuilt later (take_stream_channel, reload) must not go back to the synthetic
+		// clock, and the next reloadconf must not see 'synthetic_ptp changed' on every stream and rebuild them all
+		s->synthetic_ptp = 0;
+		use_ptp_clock(s->stream, ptp_clock); // no-op for a stream already on this clock
 		STREAM_WRITER_UNLOCK(s);
 	}
 
@@ -2112,6 +2141,44 @@ static void *init_ptp(int domain, char *iface)
 	return clock;
 }
 
+// TRUE while any session (in any call state) uses the stream through its endpoint
+static switch_bool_t stream_has_sessions(shared_audio_stream_t *s)
+{
+	switch_hash_index_t *hi;
+	switch_bool_t used = FALSE;
+
+	switch_mutex_lock(aes67_globals.pvt_lock);
+	for (hi = switch_core_hash_first(aes67_globals.call_hash); hi; hi = switch_core_hash_next(&hi)) {
+		void *val;
+		private_t *tp;
+		switch_core_hash_this(hi, NULL, NULL, &val);
+		tp = val;
+		if (tp && tp->audio_endpoint && (tp->audio_endpoint->in_stream == s || tp->audio_endpoint->out_stream == s)) {
+			used = TRUE;
+			switch_safe_free(hi);
+			break;
+		}
+	}
+	switch_mutex_unlock(aes67_globals.pvt_lock);
+	return used;
+}
+
+// Endpoints must not keep pointing at a stream that is about to be freed; load_endpoints() then re-reads them
+// (caller holds sh_shtreams_lock, which also guards the endpoints hash)
+static void detach_stream_from_endpoints(shared_audio_stream_t *s)
+{
+	switch_hash_index_t *hi;
+	for (hi = switch_core_hash_first(aes67_globals.endpoints); hi; hi = switch_core_hash_next(&hi)) {
+		void *val;
+		audio_endpoint_t *e;
+		switch_core_hash_this(hi, NULL, NULL, &val);
+		e = val;
+		if (!e) continue;
+		if (e->in_stream == s) e->in_stream = NULL;
+		if (e->out_stream == s) e->out_stream = NULL;
+	}
+}
+
 static switch_status_t load_streams(switch_xml_t streams, switch_bool_t reload)
 {
 	switch_status_t status = SWITCH_STATUS_SUCCESS;
@@ -2133,11 +2200,18 @@ static switch_status_t load_streams(switch_xml_t streams, switch_bool_t reload)
 			switch_core_hash_this(hi, NULL, NULL, (void **)&stream);
 
 			if (NULL == switch_xml_find_child(streams, "stream", "name", stream->name)) {
-				// FIXME: Prevent crash due to removal of stream currently used in active call/session
-				// if (endpoint_in_use())  /// FIXME to prevent stream in use -add if (enpoint_in_use - need to get
-				// endpoint for that stream)
+				// A stream still used by a call is kept until a later reloadconf: freeing it left those
+				// sessions (and their endpoints) pointing at freed memory
+				if (stream_has_sessions(stream)) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+									  "Stream %s was removed from the config but is in use by a call: kept until the "
+									  "next reloadconf\n", stream->name);
+					continue;
+				}
+				detach_stream_from_endpoints(stream);
 				switch_core_hash_delete(aes67_globals.sh_streams, stream->name);
 				free_shared_audio_stream(stream);
+				switch_safe_free(hi); // iterator abandoned
 				// FIXME: this is a bit ugly, but if we delete, the iterator is invalidated, so we restart
 				goto again;
 			}
@@ -2204,21 +2278,21 @@ static switch_status_t load_streams(switch_xml_t streams, switch_bool_t reload)
 							  stream_name, var, val);
 			if (!strcmp(var, "tx-address")) {
 				if (stream->outdev == NULL) {
-					switch_malloc(stream->outdev, sizeof(udp_sock_t));
+					switch_zmalloc(stream->outdev, sizeof(udp_sock_t));
 					stream->outdev->port = aes67_globals.outdev ? aes67_globals.outdev->port : 0;
 				}
 				strncpy(stream->outdev->ip_addr, val, IP_ADDR_MAX_LEN - 1);
 			} else if (!strcmp(var, "tx-port")) {
-				if (stream->outdev == NULL) switch_malloc(stream->outdev, sizeof(udp_sock_t));
+				if (stream->outdev == NULL) switch_zmalloc(stream->outdev, sizeof(udp_sock_t));
 				stream->outdev->port = atoi(val);
 			} else if (!strcmp(var, "rx-address")) {
 				if (stream->indev == NULL) {
-					switch_malloc(stream->indev, sizeof(udp_sock_t));
+					switch_zmalloc(stream->indev, sizeof(udp_sock_t));
 					stream->indev->port = (aes67_globals.indev ? aes67_globals.indev->port : 0);
 				}
 				strncpy(stream->indev->ip_addr, val, IP_ADDR_MAX_LEN - 1);
 			} else if (!strcmp(var, "rx-port")) {
-				if (stream->indev == NULL) switch_malloc(stream->indev, sizeof(udp_sock_t));
+				if (stream->indev == NULL) switch_zmalloc(stream->indev, sizeof(udp_sock_t));
 				stream->indev->port = atoi(val);
 			} else if (!strcmp(var, "sample-rate")) {
 				stream->sample_rate = atoi(val);
@@ -2287,6 +2361,8 @@ static switch_status_t load_streams(switch_xml_t streams, switch_bool_t reload)
 		if (stream->indev == NULL && stream->outdev == NULL) {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "You need at least one device for stream '%s'\n",
 							  stream_name);
+			g_rw_lock_clear(&stream->rwlock);
+			switch_safe_free(stream); // was leaked
 			continue;
 		}
 
@@ -2367,7 +2443,7 @@ static shared_audio_stream_t *check_stream(char *streamstr, int check_input, int
 	stream = switch_core_hash_find_locked(aes67_globals.sh_streams, stream_name, aes67_globals.sh_shtreams_lock);
 	if (!stream) { return NULL; }
 
-	if (cnum < 0 || cnum > stream->channels) { return NULL; }
+	if (cnum < 0 || cnum >= stream->channels) { return NULL; } // channels are 0-based
 
 	if (check_input && stream->indev == NULL) { return NULL; }
 
@@ -2378,9 +2454,14 @@ static shared_audio_stream_t *check_stream(char *streamstr, int check_input, int
 	return stream;
 }
 
+// TRUE while any session uses the endpoint, in any call state: an endpoint freed by reloadconf while a call on
+// it was still ringing/routing (only ACTIVE calls were checked) left that session with a dangling pointer
 static switch_bool_t endpoint_in_use(audio_endpoint_t *endp)
 {
 	switch_hash_index_t *hi;
+	switch_bool_t used = FALSE;
+
+	switch_mutex_lock(aes67_globals.pvt_lock);
 	for (hi = switch_core_hash_first(aes67_globals.call_hash); hi; hi = switch_core_hash_next(&hi)) {
 		const void *var;
 		void *val;
@@ -2389,19 +2470,15 @@ static switch_bool_t endpoint_in_use(audio_endpoint_t *endp)
 		switch_core_hash_this(hi, &var, NULL, &val);
 		tech_pvt = val;
 
-		if (tech_pvt->audio_endpoint == endp) { /// check need for mutex
-
-			switch_channel_t *ch = switch_core_session_get_channel(tech_pvt->session);
-			switch_channel_callstate_t state = switch_channel_get_callstate(ch);
-
-			if (state == CCS_ACTIVE) {
-				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, " %s's session is ACTIVE",
-								  tech_pvt->audio_endpoint->name);
-				return TRUE;
-			}
+		if (tech_pvt && tech_pvt->audio_endpoint == endp) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "endpoint %s is in use by a call\n", endp->name);
+			used = TRUE;
+			switch_safe_free(hi);
+			break;
 		}
 	}
-	return FALSE;
+	switch_mutex_unlock(aes67_globals.pvt_lock);
+	return used;
 }
 
 static switch_bool_t endpoint_compare(audio_endpoint_t *curr, audio_endpoint_t *new)
@@ -2437,6 +2514,10 @@ static switch_status_t load_endpoints(switch_xml_t endpoints, switch_bool_t relo
 	switch_xml_t param, myendpoint;
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "%soading endpoints ...\n", reload ? "Rel" : "L");
 
+	// The endpoints hash is read by every outgoing call (channel_outgoing_channel): guard all changes with
+	// sh_shtreams_lock (recursive, so check_stream() can still take it)
+	switch_mutex_lock(aes67_globals.sh_shtreams_lock);
+
 	if (reload) {
 		switch_hash_index_t *hi;
 		audio_endpoint_t *endpoint;
@@ -2452,6 +2533,7 @@ static switch_status_t load_endpoints(switch_xml_t endpoints, switch_bool_t relo
 				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "removing endpoint %s\n", endpoint->name);
 				switch_core_hash_delete(aes67_globals.endpoints, endpoint->name);
 				switch_safe_free(endpoint);
+				switch_safe_free(hi); // iterator abandoned
 				// FIXME: this is a bit ugly, but if we delete, the iterator is invalidated, so we restart
 				goto again;
 			}
@@ -2554,6 +2636,7 @@ static switch_status_t load_endpoints(switch_xml_t endpoints, switch_bool_t relo
 			switch_core_hash_insert(aes67_globals.endpoints, endpoint->name, endpoint);
 		}
 	}
+	switch_mutex_unlock(aes67_globals.sh_shtreams_lock);
 	return status;
 }
 
@@ -2599,28 +2682,29 @@ static switch_status_t load_globals(switch_xml_t cfg)
 				set_global_cid_num(val);
 			} else if (!strcmp(var, "tx-address")) {
 				if (aes67_globals.outdev == NULL) {
-					switch_malloc(aes67_globals.outdev, sizeof(udp_sock_t));
+					switch_zmalloc(aes67_globals.outdev, sizeof(udp_sock_t));
 					aes67_globals.outdev->port = 0;
 				}
 				strncpy(aes67_globals.outdev->ip_addr, val, IP_ADDR_MAX_LEN - 1);
 			} else if (!strcmp(var, "tx-port")) {
-				if (aes67_globals.outdev == NULL) switch_malloc(aes67_globals.outdev, sizeof(udp_sock_t));
+				if (aes67_globals.outdev == NULL) switch_zmalloc(aes67_globals.outdev, sizeof(udp_sock_t));
 				aes67_globals.outdev->port = atoi(val);
 			} else if (!strcmp(var, "rx-address")) {
 				if (aes67_globals.indev == NULL) {
-					switch_malloc(aes67_globals.indev, sizeof(udp_sock_t));
+					switch_zmalloc(aes67_globals.indev, sizeof(udp_sock_t));
 					aes67_globals.indev->port = 0;
 				}
 				strncpy(aes67_globals.indev->ip_addr, val, IP_ADDR_MAX_LEN - 1);
 			} else if (!strcmp(var, "rx-port")) {
-				if (aes67_globals.indev == NULL) switch_malloc(aes67_globals.indev, sizeof(udp_sock_t));
+				if (aes67_globals.indev == NULL) switch_zmalloc(aes67_globals.indev, sizeof(udp_sock_t));
 				aes67_globals.indev->port = atoi(val);
 			} else if (!strcasecmp(var, "unload-on-device-fail")) {
 				aes67_globals.unload_device_fail = switch_true(val);
 			} else if (!strcasecmp(var, "tx-codec")) {
-				if (!strcasecmp(val, "L24")) { aes67_globals.tx_codec = L24; }
+				// anything but L24 means L16 (a reload could only switch to L24, never back)
+				aes67_globals.tx_codec = !strcasecmp(val, "L24") ? L24 : L16;
 			} else if (!strcasecmp(var, "rx-codec")) {
-				if (!strcasecmp(val, "L24")) { aes67_globals.rx_codec = L24; }
+				aes67_globals.rx_codec = !strcasecmp(val, "L24") ? L24 : L16;
 			} else if (!strcasecmp(var, "ptime-ms")) {
 				aes67_globals.ptime_ms = strtod(val, NULL);
 			} else if (!strcasecmp(var, "ptp-domain")) {
@@ -2776,6 +2860,20 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_aes67_shutdown)
 		aes67_globals.clock = NULL;
 	}
 
+	// endpoints were never freed at unload
+	{
+		switch_hash_index_t *hi;
+		switch_mutex_lock(aes67_globals.sh_shtreams_lock);
+		for (hi = switch_core_hash_first(aes67_globals.endpoints); hi; hi = switch_core_hash_next(&hi)) {
+			void *val;
+			switch_core_hash_this(hi, NULL, NULL, &val);
+			switch_safe_free(val);
+		}
+		switch_mutex_unlock(aes67_globals.sh_shtreams_lock);
+	}
+	switch_safe_free(aes67_globals.indev);
+	switch_safe_free(aes67_globals.outdev);
+
 	switch_core_hash_destroy(&aes67_globals.call_hash);
 	switch_core_hash_destroy(&aes67_globals.sh_streams);
 	switch_core_hash_destroy(&aes67_globals.endpoints);
@@ -2793,10 +2891,14 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_aes67_shutdown)
 	switch_safe_free(aes67_globals.hold_file);
 	switch_safe_free(aes67_globals.timer_name);
 
-	// todo clean cng_frame.codec
-
-	switch_core_codec_destroy(aes67_globals.cng_frame.codec); /// FIXME: check if initialized
-	free(aes67_globals.cng_frame.codec);
+	// Free what was allocated at load, not whatever cng_frame.codec points to now: create_codecs() repoints it
+	// at the static aes67_globals.read_codec, and free() on that address corrupted the heap
+	if (cng_codec_alloc) {
+		if (switch_core_codec_ready(cng_codec_alloc)) switch_core_codec_destroy(cng_codec_alloc);
+		free(cng_codec_alloc);
+		cng_codec_alloc = NULL;
+	}
+	aes67_globals.cng_frame.codec = NULL;
 
 	// check for leaks
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
@@ -3307,6 +3409,7 @@ static switch_status_t list_endpoints(switch_stream_handle_t *stream)
 {
 	switch_hash_index_t *hi;
 	int cnt = 0;
+	switch_mutex_lock(aes67_globals.sh_shtreams_lock); // also guards the endpoints hash
 	for (hi = switch_core_hash_first(aes67_globals.endpoints); hi; hi = switch_core_hash_next(&hi)) {
 		const void *var;
 		void *val;
@@ -3318,6 +3421,7 @@ static switch_status_t list_endpoints(switch_stream_handle_t *stream)
 							   e->out_stream ? e->out_stream->name : "(none)");
 		cnt++;
 	}
+	switch_mutex_unlock(aes67_globals.sh_shtreams_lock);
 	stream->write_function(stream, "Total endpoints: %d\n", cnt);
 	return SWITCH_STATUS_SUCCESS;
 }
@@ -3512,13 +3616,14 @@ SWITCH_STANDARD_API(aes_cmd)
 		if (!argv[2]) goto done;
 		if (!strcasecmp(argv[2], "on")) {
 			if (STREAM_READER_TRYLOCK(astream)) {
-				drop_output_buffers(FALSE, astream->stream);
-
 				astream->txflow = TRUE;
 				// We still need txflow during the pipeline init to set valve's drop property
 				// the stream is initialized after the pipeline is created, so we need to preserve
 				// txflow somewhere until then
-				astream->stream->txdrop = FALSE;
+				if (astream->stream) { // NULL when the pipeline could not be created
+					drop_output_buffers(FALSE, astream->stream);
+					astream->stream->txdrop = FALSE;
+				}
 				stream->write_function(stream, "Tx buffers flowing!\n");
 
 				STREAM_READER_UNLOCK(astream);
@@ -3527,10 +3632,11 @@ SWITCH_STANDARD_API(aes_cmd)
 			}
 		} else if (!strcasecmp(argv[2], "off")) {
 			if (STREAM_READER_TRYLOCK(astream)) {
-				drop_output_buffers(TRUE, astream->stream);
-
 				astream->txflow = FALSE;
-				astream->stream->txdrop = TRUE;
+				if (astream->stream) {
+					drop_output_buffers(TRUE, astream->stream);
+					astream->stream->txdrop = TRUE;
+				}
 				stream->write_function(stream, "Tx buffers dropping!\n");
 
 				STREAM_READER_UNLOCK(astream);
@@ -3559,10 +3665,19 @@ SWITCH_STANDARD_API(aes_cmd)
 			goto done;
 		}
 
-		if (argv[2])
-			dump_pipeline(astream->stream->pipeline, argv[2]);
-		else
-			dump_pipeline(astream->stream->pipeline, "clidump");
+		if (STREAM_READER_TRYLOCK(astream)) {
+			if (astream->stream && astream->stream->pipeline) {
+				dump_pipeline(astream->stream->pipeline, argv[2] ? argv[2] : "clidump");
+				if (!g_getenv("GST_DEBUG_DUMP_DOT_DIR")) {
+					stream->write_function(stream, "GST_DEBUG_DUMP_DOT_DIR is not set: no .dot file written\n");
+				}
+			} else {
+				stream->write_function(stream, "Stream %s has no pipeline\n", argv[1]);
+			}
+			STREAM_READER_UNLOCK(astream);
+		} else {
+			stream->write_function(stream, "Stream locked, retry\n");
+		}
 
 	} else if (!strcasecmp(argv[0], "allocs")) {
 		stream->write_function(stream, "\tbufs: %d\n", g_alloc_counts.bufs);

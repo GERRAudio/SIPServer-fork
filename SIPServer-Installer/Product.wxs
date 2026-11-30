@@ -61,11 +61,13 @@
 			<ComponentGroupRef Id="SIPServerManuals"/>
 		</Feature>
 
-		<!-- Bundled Vosk ASR engine (small en-us model + VoskASR service). Optional, OFF by default:
-		     Level 2 is above INSTALLLEVEL (1), so it is only installed when INSTALL_VOSK=1
-		     (the checkbox on ConfigOptionsDlg, or INSTALL_VOSK=1 on the msiexec command line). -->
+		<!-- Bundled Vosk ASR engine (small en-us model + VoskASR service). Optional, OFF by default on a NEW server:
+		     Level 2 is above INSTALLLEVEL (1), so it is only installed when INSTALL_VOSK=1 (the checkbox on
+		     ConfigOptionsDlg, or INSTALL_VOSK=1 on the msiexec command line) or when this server already has the
+		     VoskASR service (VOSK_EXISTING): an existing Vosk is always kept, ticked or not (an unticked box on an
+		     upgrade used to remove it, leaving ASR without its engine). -->
 		<Feature Id="VoskASR" Title="Vosk ASR engine (bundled)" Level="2" AllowAdvertise="no">
-			<Level Value="1" Condition="INSTALL_VOSK = 1" />
+			<Level Value="1" Condition="INSTALL_VOSK = 1 OR VOSK_EXISTING" />
 			<ComponentGroupRef Id="VoskASREngine"/>
 		</Feature>
 
@@ -97,7 +99,7 @@
 				<Control Id="OverwriteVoskCheckbox" Type="CheckBox" X="25" Y="74" Width="320" Height="17" Property="OVERWRITE_VOSKCONF" CheckBoxValue="1" Text="Overwrite autoload_configs\vosk.conf.xml with this version's default" />
 				<Control Id="OverwriteNote" Type="Text" X="25" Y="94" Width="320" Height="20" NoPrefix="yes" Text="Unticked = the site's file is kept. A replaced file is saved first in [AppRoot]SIPServerConfigBackup." />
 				<Control Id="InstallVoskCheckbox" Type="CheckBox" X="25" Y="116" Width="320" Height="17" Property="INSTALL_VOSK" CheckBoxValue="1" Text="Install the bundled Vosk ASR engine (small en-us model, VoskASR service)" />
-				<Control Id="InstallVoskNote" Type="Text" X="37" Y="132" Width="308" Height="20" NoPrefix="yes" Text="Note: the Vosk engine service is required for ASR to function. Untick only if a Vosk server runs elsewhere (unticked on upgrade removes a local Vosk)." />
+				<Control Id="InstallVoskNote" Type="Text" X="37" Y="132" Width="308" Height="20" NoPrefix="yes" Text="Note: the Vosk engine service is required for ASR to function. An existing local Vosk is always kept (ticked or not); untick only on a new server whose Vosk runs elsewhere." />
 				<Control Id="ManualTitle" Type="Text" X="25" Y="155" Width="320" Height="12" NoPrefix="yes" Text="Check by hand after setup (shown again in the summary):" />
 				<Control Id="ManualText" Type="Text" X="25" Y="167" Width="320" Height="64" NoPrefix="yes" Text="- conf\vars.xml: setIPv4 (admin / SIP) and multicastIP (AES67) - set from the addresses on the IP page.&#13;&#10;- conf\autoload_configs\event_socket.conf.xml: apply-inbound-acl names the list in acl.conf.xml.&#13;&#10;- conf\autoload_configs\acl.conf.xml: that list must allow every server that uses the event socket (e.g. the dashboard) as plain IPv4 /32 entries. Restart SIPServer after editing." />
 				<Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
@@ -110,8 +112,9 @@
 
 			<Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="ConfigOptionsDlg" Order="3" Condition="LicenseAccepted = &quot;1&quot;" />
 			<!-- Feature conditions are evaluated before the UI, so the checkbox selects the VoskASR feature directly -->
-			<Publish Dialog="ConfigOptionsDlg" Control="Next" Event="AddLocal" Value="VoskASR" Condition="INSTALL_VOSK = 1" Order="1" />
-			<Publish Dialog="ConfigOptionsDlg" Control="Next" Event="Remove" Value="VoskASR" Condition="NOT INSTALL_VOSK = 1" Order="2" />
+			<!-- An existing VoskASR (VOSK_EXISTING) is never removed by an unticked box -->
+			<Publish Dialog="ConfigOptionsDlg" Control="Next" Event="AddLocal" Value="VoskASR" Condition="INSTALL_VOSK = 1 OR VOSK_EXISTING" Order="1" />
+			<Publish Dialog="ConfigOptionsDlg" Control="Next" Event="Remove" Value="VoskASR" Condition="NOT INSTALL_VOSK = 1 AND NOT VOSK_EXISTING" Order="2" />
 			<Publish Dialog="ConfigOptionsDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="3" />
 			<Publish Dialog="ConfigOptionsDlg" Control="Back" Event="NewDialog" Value="LicenseAgreementDlg" />
 			<Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="ConfigOptionsDlg" Order="3" />
@@ -163,6 +166,13 @@
 		<Property Id="OVERWRITE_VOSKCONF" Secure="yes" />
 		<!-- INSTALL_VOSK 1 = install the bundled Vosk engine + VoskASR service (VoskASR feature); empty (default) = not installed -->
 		<Property Id="INSTALL_VOSK" Secure="yes" />
+		<!-- VOSK_EXISTING: set (to the service's ImagePath) when the VoskASR service already exists on this server.
+		     Read by AppSearch, before the previous version is removed. Keeps the Vosk feature installed and pre-ticks
+		     the checkbox. -->
+		<Property Id="VOSK_EXISTING" Secure="yes">
+			<RegistrySearch Id="VoskAsrServiceSearch" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\VoskASR" Name="ImagePath" Type="raw" Bitness="always64" />
+		</Property>
+		<SetProperty Id="INSTALL_VOSK" Value="1" After="AppSearch" Sequence="both" Condition="VOSK_EXISTING AND NOT INSTALL_VOSK" />
 
 		<SetProperty Id="WixQuietExecCmdLine"
 					 Value='"[System64Folder]cmd.exe" /c (if exist "[TempFolder]SIPS_ConfigBackup" rmdir /s /q "[TempFolder]SIPS_ConfigBackup") &amp; mkdir "[TempFolder]SIPS_ConfigBackup" &amp; (if exist "[MyAppFolder]conf\dialplan\00_asr.xml" copy /y "[MyAppFolder]conf\dialplan\00_asr.xml" "[TempFolder]SIPS_ConfigBackup\") &amp; (if exist "[MyAppFolder]conf\autoload_configs\vosk.conf.xml" copy /y "[MyAppFolder]conf\autoload_configs\vosk.conf.xml" "[TempFolder]SIPS_ConfigBackup\") &amp; (if exist "[AppRoot]SIPServerConfigBackup\InstallSummary.txt" del /q "[AppRoot]SIPServerConfigBackup\InstallSummary.txt") &amp; (if exist "[TempFolder]SIPS_VoskPrev.txt" del /q "[TempFolder]SIPS_VoskPrev.txt") &amp; (reg query "HKLM\SYSTEM\CurrentControlSet\Services\VoskASR\Parameters" /v AppParameters 1>"[TempFolder]SIPS_VoskPrev.txt" 2>NUL) &amp; exit /b 0'
@@ -185,6 +195,15 @@
 					 Sequence="execute" />
 		<CustomAction Id="SetupVoskModel" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
 
+		<!-- Last step: make sure the SIPServer service exists (re-created if the old version's uninstall left it deleted
+		     or marked for deletion), start it, check it keeps running, and add the result to InstallSummary.txt
+		     (InstallUtils\Start-SIPServer.ps1). Setup used to leave SIPServer stopped until a manual start or reboot. -->
+		<SetProperty Id="StartSIPServer"
+					 Value='"[System64Folder]WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "[MyAppFolder]Start-SIPServer.ps1" -AppDir "[MyAppFolder]." -HistoryRoot "[AppRoot]SIPServerConfigBackup" -SummaryPath "[AppRoot]SIPServerConfigBackup\InstallSummary.txt"'
+					 Before="StartSIPServer"
+					 Sequence="execute" />
+		<CustomAction Id="StartSIPServer" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
+
 		<CustomAction Id="LoadInstallSummary" Script="jscript" ScriptSourceFile="$(IconsEtcHarvestDir)\LoadInstallSummary.js" Execute="immediate" Return="ignore" />
 		<AdminUISequence>
 			<Show Dialog="MsiRMFilesInUse" Condition="0" Overridable="yes" Sequence="1"  />
@@ -193,9 +212,12 @@
 		<InstallExecuteSequence>
 			<Custom Action="StopApp" After="InstallInitialize"  />
 			<Custom Action="StopSvc" After="StopApp"  />
-			<Custom Action="DeleteSvc" After="StopSvc"  />
+			<!-- The services are deleted only by a real uninstall. Deleting them on every install made Windows only mark
+			     them for deletion while anything held them open (services.msc, the dashboard), and the nssm install
+			     that follows then failed, leaving no service. On install/upgrade the existing services are reconfigured. -->
+			<Custom Action="DeleteSvc" After="StopSvc" Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' />
 			<Custom Action="StopVoskSvc" After="DeleteSvc" />
-			<Custom Action="DeleteVoskSvc" After="StopVoskSvc" />
+			<Custom Action="DeleteVoskSvc" After="StopVoskSvc" Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' />
 			<Custom Action="Backup" After="DeleteVoskSvc" Condition ='UPGRADINGPRODUCTCODE AND REMOVE~="ALL" AND NOT REINSTALL="ALL"'/>
 			<Custom Action="Rename" After="Backup"/>
 			<Custom Action="DeployMissingConfigs" Before="SetIP" Condition='NOT REMOVE="ALL"' />
@@ -211,14 +233,16 @@
 			<Custom Action="ConfigureSIPServerConfig" After="SetIP" Condition='NOT REMOVE="ALL"' />
 			
 			<!-- SIPServer Service Sequence -->
-			<Custom Action="InstallService" Before="InstallFinalize" />
+			<!-- not on uninstall: it re-created the service that DeleteSvc had just removed -->
+			<Custom Action="InstallService" Before="InstallFinalize" Condition='NOT REMOVE="ALL"' />
 			<Custom Action="ConfigSvcStartup" After="InstallService" Condition='NOT REMOVE="ALL"' />
 			<Custom Action="ConfigSvcSetup" After="ConfigSvcStartup" Condition='NOT REMOVE="ALL"' />
 
 			<!-- VoskASR Service Sequence: only when the VoskASR feature is being installed (&VoskASR=3)
 			     or is already installed and not being removed (repair / reinstall). The old service is always
-			     stopped and deleted above (StopVoskSvc / DeleteVoskSvc). -->
-			<Custom Action="InstallVoskService" Before="InstallFinalize" Condition='NOT REMOVE="ALL" AND ((&amp;VoskASR=3) OR (!VoskASR=3 AND NOT &amp;VoskASR=2))' />
+			     stopped above (StopVoskSvc) and, unless this is a real uninstall, reconfigured here (nssm install then only
+			     reports that it exists). Ordered after the SIPServer service steps so StartSIPServer runs last. -->
+			<Custom Action="InstallVoskService" After="ConfigSvcSetup" Condition='NOT REMOVE="ALL" AND ((&amp;VoskASR=3) OR (!VoskASR=3 AND NOT &amp;VoskASR=2))' />
 			<Custom Action="SetDirVoskService" After="InstallVoskService" Condition='NOT REMOVE="ALL" AND ((&amp;VoskASR=3) OR (!VoskASR=3 AND NOT &amp;VoskASR=2))' />
 			<Custom Action="SetArgsVoskService" After="SetDirVoskService" Condition='NOT REMOVE="ALL" AND ((&amp;VoskASR=3) OR (!VoskASR=3 AND NOT &amp;VoskASR=2))' />
 			<Custom Action="SetThrottleVoskService" After="SetArgsVoskService" Condition='NOT REMOVE="ALL" AND ((&amp;VoskASR=3) OR (!VoskASR=3 AND NOT &amp;VoskASR=2))' />
@@ -227,7 +251,10 @@
 			<Custom Action="ConfigVoskSvcSetup" After="SetDelayVoskService" Condition='NOT REMOVE="ALL" AND ((&amp;VoskASR=3) OR (!VoskASR=3 AND NOT &amp;VoskASR=2))' />
 			<!-- Installs/checks the model, sets the service's model, starts the service and reports (replaces StartVoskSvc) -->
 			<Custom Action="SetupVoskModel" After="ConfigVoskSvcSetup" Condition='NOT REMOVE="ALL" AND ((&amp;VoskASR=3) OR (!VoskASR=3 AND NOT &amp;VoskASR=2))' />
-			
+
+			<!-- Start SIPServer last (after Vosk, whose step is skipped when the feature is not installed) -->
+			<Custom Action="StartSIPServer" After="SetupVoskModel" Condition='NOT REMOVE="ALL"' />
+
 			<Custom Action="LaunchReadme" After ="InstallFinalize" Condition='WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1  and NOT Installed'/>
 		</InstallExecuteSequence>
 	</Package>
@@ -432,6 +459,9 @@
 			<Component Id="SetupVoskModelScript" Guid="0C7E2B91-5F4A-4E3D-9B6C-8A1D2E3F4B60">
 				<File Id="SetupVoskModelPs1" Source="$(var.IconsEtcHarvestDir)\Setup-VoskModel.ps1" KeyPath="yes" />
 			</Component>
+			<Component Id="StartSIPServerScript" Guid="5D8A3C61-2B7E-4F94-A0C5-9E6B1D7F3A28">
+				<File Id="StartSIPServerPs1" Source="$(var.IconsEtcHarvestDir)\Start-SIPServer.ps1" KeyPath="yes" />
+			</Component>
 			<Component Id="readme.txt" Guid="2A142FE7-4D4D-43F8-AD24-A8144543933B">
 				<File Id="readme.txt" Source="$(var.IconsEtcHarvestDir)\readme.txt" KeyPath="yes" />
 			</Component>
@@ -511,10 +541,10 @@
 
 		<CustomAction Id="StopApp" ExeCommand='cmd.exe /c  echo Stopping SIPServer... please do not close window &amp;&amp; [MyAppFolder]\SIPServer.exe -stop 2>NUL >NUL &amp;&amp; taskkill /F /IM gst-ptp-helper.exe 2>NUL >NUL' Directory="MyAppFolder" Execute="deferred" Return="ignore" Impersonate="no" />
 		<CustomAction Id="StopSvc" ExeCommand='cmd.exe /c echo Stopping service... please do not close window &amp;&amp; sc stop SIPServer 2>NUL >NUL &amp;&amp; sc stop "SIP Server" 2>NUL >NUL' Directory="MyAppFolder" Execute="deferred" Return="ignore" Impersonate="no" />
-		<CustomAction Id="DeleteSvc" ExeCommand='cmd.exe /c echo Uninstalling service... please do not close window &amp;&amp; sc delete SIPServer 2>NUL >NUL  sc delete "SIP Server" 2>NUL >NUL' Directory="MyAppFolder" Execute="deferred" Return="ignore" Impersonate="no" />
+		<CustomAction Id="DeleteSvc" ExeCommand='cmd.exe /c echo Uninstalling service... please do not close window &amp;&amp; sc delete SIPServer 2>NUL >NUL &amp; sc delete "SIP Server" 2>NUL >NUL' Directory="MyAppFolder" Execute="deferred" Return="ignore" Impersonate="no" />
 
 		<CustomAction Id="StopVoskSvc" ExeCommand='cmd.exe /c echo Stopping ASR service... please do not close window &amp;&amp; sc stop VoskASR 2>NUL >NUL &amp;' Directory="MyAppFolder" Execute="deferred" Return="ignore" Impersonate="no" />
-		<CustomAction Id="DeleteVoskSvc" ExeCommand='cmd.exe /c echo Uninstalling service... please do not close window &amp;&amp; sc delete VoskASR 2>' Directory="MyAppFolder" Execute="deferred" Return="ignore" Impersonate="no" />
+		<CustomAction Id="DeleteVoskSvc" ExeCommand='cmd.exe /c echo Uninstalling service... please do not close window &amp;&amp; sc delete VoskASR 2>NUL >NUL' Directory="MyAppFolder" Execute="deferred" Return="ignore" Impersonate="no" />
 
 		<CustomAction Id="Backup" ExeCommand='cmd.exe /c echo Backing up... please do not close window. This may take some time depending on the size of the log files. &amp;&amp; XCOPY [MyAppFolder] [AppRoot]\SIPServerTemp /Y/C/H/E/J/K/O/Q/I >NUL 2>NUL' Directory="AppRoot" Execute="deferred" Return="ignore" Impersonate="no" />
 		<CustomAction Id="Rename" ExeCommand='cmd.exe /c [MyAppFolder]\RenBackup.bat [AppRoot] ' Directory="AppRoot" Execute="deferred" Return="ignore" Impersonate="no" />
@@ -526,7 +556,7 @@
 
 		<CustomAction Id="InstallVoskService" ExeCommand='[MyAppFolder]nssm.exe install VoskASR "[MyAppFolder]Vosk\Vosk_server.exe"' Directory="MyAppFolder" Execute="deferred" Impersonate="no" Return="ignore" />
 		<CustomAction Id="SetDirVoskService" ExeCommand='[MyAppFolder]nssm.exe set VoskASR AppDirectory "[MyAppFolder]Vosk"' Directory="MyAppFolder" Execute="deferred" Impersonate="no" Return="ignore" />
-		<CustomAction Id="SetArgsVoskService" ExeCommand='[MyAppFolder]nssm.exe set VoskASR AppParameters "[VoskDir]models\vosk-model-small-en-us-0.15 2700"' Directory="MyAppFolder" Execute="deferred" Impersonate="no" Return="ignore" />
+		<CustomAction Id="SetArgsVoskService" ExeCommand='[MyAppFolder]nssm.exe set VoskASR AppParameters "[VoskDir]models\vosk-model-small-en-us-0.15 2700 60 0 0.0.0.0"' Directory="MyAppFolder" Execute="deferred" Impersonate="no" Return="ignore" />
 		<CustomAction Id="SetThrottleVoskService" ExeCommand='[MyAppFolder]nssm.exe set VoskASR AppThrottle 10000' Directory="MyAppFolder" Execute="deferred" Impersonate="no" Return="ignore" />
 		<CustomAction Id="SetLogVoskService" ExeCommand='cmd.exe /c "[MyAppFolder]nssm.exe" set VoskASR AppStdout "[MyAppFolder]Vosk\vosk_server.log" &amp;&amp; "[MyAppFolder]nssm.exe" set VoskASR AppStderr "[MyAppFolder]Vosk\vosk_server.log" &amp;&amp; "[MyAppFolder]nssm.exe" set VoskASR AppRotateFiles 1 &amp;&amp; "[MyAppFolder]nssm.exe" set VoskASR AppRotateBytes 5242880' Directory="MyAppFolder" Execute="deferred" Impersonate="no" Return="ignore" />
 		<CustomAction Id="ConfigVoskSvcSetup" ExeCommand='cmd.exe /c echo Configuring service... please do not close window &amp;&amp; sc failure VoskASR reset=259100 actions=restart/10000 2>NUL >NUL' Directory="MyAppFolder" Execute="deferred" Return="ignore" Impersonate="no" />

@@ -106,7 +106,7 @@ try {
     if (Test-Path -LiteralPath (Join-Path $AppDir 'Vosk\Vosk_server.exe')) {
         S "  Bundled Vosk engine: INSTALLED - model and VoskASR service status: see VOSK ASR MODEL AND SERVICE below."
     } else {
-        S "  Bundled Vosk engine: NOT installed (checkbox left unticked)."
+        S "  Bundled Vosk engine: NOT installed (checkbox left unticked, and no VoskASR service was found)."
         S "  NOTE: a running Vosk engine service is REQUIRED for ASR to function. Either re-run setup and tick"
         S "  'Install the bundled Vosk ASR engine', or point conf\autoload_configs\vosk.conf.xml at a Vosk server elsewhere."
     }
@@ -158,7 +158,7 @@ try {
     } catch { S "  Could not read the ACL files: $($_.Exception.Message)" }
 
     S ""
-    S "Start (or restart) the SIPServer service when ready. Log: $(Join-Path $HistoryRoot 'ConfigSetup.log')"
+    S "Setup starts the SIPServer service at the end (see SIPSERVER SERVICE below). Log: $(Join-Path $HistoryRoot 'ConfigSetup.log')"
 }
 catch {
     S "ERROR: $($_.Exception.Message)"

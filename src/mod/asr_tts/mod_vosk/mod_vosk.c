@@ -6,7 +6,7 @@
  Threaded version - 2026-11-05 - eliminates clicks - but uses a bigger buffer  not deployed
  */
 
-static char *version_date = "2026-11-23";
+static char *version_date = "2026-11-30";
 
 #define __PRETTY_FUNCTION__ __func__
 #include <switch.h>
@@ -262,12 +262,38 @@ static switch_status_t vosk_buf_reserve(char **buf, switch_size_t *cap, switch_s
 	return SWITCH_STATUS_SUCCESS;
 }
 
+/* 1 when r is a final result with non-empty text (from the server, or forced by vosk_check_results_locked) */
+static int vosk_is_nonempty_final(const char *r)
+{
+	cJSON *root;
+	const char *t;
+	int ok;
+
+	if (!r || strstr(r, "\"partial\"")) return 0;
+	root = cJSON_Parse(r);
+	t = (root && cJSON_HasObjectItem(root, "text")) ? cJSON_GetObjectCstr(root, "text") : NULL;
+	ok = (t && *t);
+	if (root) cJSON_Delete(root);
+	return ok;
+}
+
 static void vosk_handle_text(vosk_t *vosk, const char *text)
 {
+	int is_partial = strstr(text, "\"partial\"") != NULL;
+
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "mod_vosk: rx text frame: %s\n", text);
+
+	/* A final result not yet collected by get_results must not be replaced by the next partial: the server
+	 * answers every 20 ms audio frame, so a final followed quickly by a partial (e.g. after a slow decode)
+	 * was lost and the command never reached the dialplan. */
+	if (is_partial && vosk_is_nonempty_final(vosk->result)) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "mod_vosk: keeping unread final, partial ignored\n");
+		return;
+	}
+
 	switch_safe_free(vosk->result);
 	vosk->result = switch_safe_strdup(text);
-	if (strstr(text, "\"partial\"")) {
+	if (is_partial) {
 		if (!vosk->last_partial || strcmp(vosk->last_partial, text) != 0) {
 			switch_safe_free(vosk->last_partial);
 			vosk->last_partial = switch_safe_strdup(text);
@@ -393,6 +419,12 @@ static void *SWITCH_THREAD_FUNC vosk_read_thread(switch_thread_t *thread, void *
 		}
 	}
 
+	/* However the loop ended (server CLOSE, read error, timeout, bad frame): tell vosk_asr_feed, which
+	 * otherwise kept sending audio to a connection nobody reads any more */
+	if (vosk->running) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "mod_vosk: connection to the Vosk server lost\n");
+	}
+	vosk->running = 0;
 	return NULL;
 }
 
@@ -907,9 +939,15 @@ static int vosk_word_in(const char *w, const char *const *list)
 static int vosk_word_in_config(const char *w)
 {
 	char key[64];
-	if (!globals.endpoint_incomplete_words || !*w || strlen(w) > sizeof(key) - 3) return 0;
+	int found;
+
+	if (!*w || strlen(w) > sizeof(key) - 3) return 0;
 	switch_snprintf(key, sizeof(key), " %s ", w);
-	return strstr(globals.endpoint_incomplete_words, key) != NULL;
+	/* reloadxml (do_load) frees and replaces the string under MUTEX */
+	switch_mutex_lock(MUTEX);
+	found = globals.endpoint_incomplete_words && strstr(globals.endpoint_incomplete_words, key) != NULL;
+	switch_mutex_unlock(MUTEX);
+	return found;
 }
 
 /* 1 when the phrase cannot be finished yet, so a short pause must not end it:
@@ -951,6 +989,14 @@ static switch_status_t vosk_check_results_locked(vosk_t *vosk)
 		cJSON *root = cJSON_Parse(vosk->result);
 		const char *partial_phrase =
 			(root && cJSON_HasObjectItem(root, "partial")) ? cJSON_GetObjectCstr(root, "partial") : NULL;
+
+		/* Nothing heard yet: no forced final. The server pretty-prints ("partial" : ""), so the empty-partial
+		 * test above never matched, and during silence an empty "final" was forced on every 20 ms partial
+		 * (4,488 "forced final: ''" log lines 23-30 Nov). */
+		if (!partial_phrase || !*partial_phrase) {
+			if (root) cJSON_Delete(root);
+			return SWITCH_STATUS_FALSE;
+		}
 
 		/* Short timeout for a complete phrase; longer while the phrase obviously continues
 		 * ("conference thirty" ... "six"), so a natural pause no longer cuts the number short.

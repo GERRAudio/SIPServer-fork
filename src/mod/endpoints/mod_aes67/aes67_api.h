@@ -3,7 +3,7 @@
 
 #include <gst/gst.h>
 #include <switch.h>
-#define MOD_AES_VERSION_DATE "2026-11-22"
+#define MOD_AES_VERSION_DATE "2026-11-30"
 #define DIRECTION_TX 1 << 0
 #define DIRECTION_RX 1 << 1
 
@@ -68,20 +68,27 @@ typedef struct {
 
 struct g_stream {
 	GstPipeline *pipeline;
+	// Each stream runs its own GMainContext on its own thread: the bus watch and the timers below are attached
+	// to it, so once stop_pipeline() has quit the loop and joined the thread no callback can still be running
+	// on this stream (with the shared default context, another stream's thread dispatched them).
+	GMainContext *context;
 	GMainLoop *mainloop;
 	GThread *thread;
 	event_callback_t *error_cb;
-	guint cb_rx_stats_id;
+	GSource *rx_stats_src;		// synthetic PTP clock update (update_clock), NULL when not used
+	GSource *bus_watch_src;		// pipeline bus watch
+	GSource *backup_timer_src;	// backup sender idle check, NULL when not a backup sender
+	GMutex clock_lock;			// update_clock() vs use_ptp_clock() on 'clock' / 'rx_stats_src'
+	GstClock *ptp_clock_in_use; // PTP clock the pipeline already runs on (re-sync does not restart it)
 	volatile gint clock_sync;
 	GstClock *clock;
 	gint sample_rate;
 	char *ts_ctx;
 	gboolean pause_backup_sender;
 	gboolean txdrop;
-	volatile gint backup_sender_idle_timer;
 	volatile gint pipeline_active; // 0 = stopping/stopped, 1 = active
+	volatile gint failed;		   // set on a pipeline ERROR/EOS: the stream is rebuilt on the next call
 	int backup_sender_idle_wait_ms;
-	guint bus_watch_id;			   // added
 	gulong deinterleave_signal_id; // added
 	guint jitterbuf_signal_id;
 	GRecMutex appsrc_mutexes[MAX_IO_CHANNELS]; // One per channel added - self init
@@ -103,7 +110,6 @@ void start_mainloop(GMainLoop *loop);
 gboolean push_buffer(g_stream_t *stream, unsigned char *payload, guint len, guint ch_idx, switch_timer_t *timer);
 int pull_buffers(g_stream_t *stream, unsigned char *payload, guint buflen, guint ch_idx, switch_timer_t *timer,
 				 gchar *session);
-void drop_input_buffers(gboolean drop, g_stream_t *stream, guint32 ch_idx);
 gchar *get_rtp_stats(g_stream_t *stream);
 void drop_output_buffers(gboolean drop, g_stream_t *stream);
 gboolean add_appsink(g_stream_t *stream, guint ch_idx, gchar *session);
