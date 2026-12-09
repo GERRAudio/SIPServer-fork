@@ -67,8 +67,38 @@ try {
             if ($overwriteAsr) {
                 S "  00_asr.xml (ASR dialplan): REPLACED with this version's default (as selected). Previous file saved."
             } else {
+                # this version's default (just installed by the MSI) - source of the retry extension below
+                $asrDefaultText = if (Test-Path -LiteralPath $asrLive) { [IO.File]::ReadAllText($asrLive) } else { '' }
                 Copy-Item -LiteralPath $asrSaved -Destination $asrLive -Force
                 S "  00_asr.xml (ASR dialplan): kept (the site's previous file was restored)."
+
+                # Communicator's retry (AsrOptions.xml RetryCount > 0) transfers the call to the single-shot extension
+                # 5604 (vosk_asr_retry). A site file from before 2026-12-09 does not have it: add the default's block
+                # (nothing else in the site's file changes; the file before the change is in the history folder).
+                try {
+                    $siteText = [IO.File]::ReadAllText($asrLive)
+                    $m = [regex]::Match($asrDefaultText, '(?s)[ \t]*<!-- 2026-12-09: single-shot retry listen.*?<extension name="vosk_asr_retry">.*?</extension>\r?\n')
+                    if (-not $m.Success) { $m = [regex]::Match($asrDefaultText, '(?s)[ \t]*<extension name="vosk_asr_retry">.*?</extension>\r?\n') }
+                    if ($siteText -notmatch 'name="vosk_asr_retry"' -and $siteText -notmatch 'expression="\^5604\$"' -and $m.Success) {
+                        $nl = if ($siteText -match "`r`n") { "`r`n" } else { "`n" }
+                        $block = ($m.Value -replace "`r?`n", $nl)
+                        $at = $siteText.LastIndexOf('</include>')
+                        if ($at -ge 0) {
+                            $newText = $siteText.Substring(0, $at) + $block + $nl + $siteText.Substring($at)
+                            $raw = [IO.File]::ReadAllBytes($asrLive)
+                            $hadBom = $raw.Length -ge 3 -and $raw[0] -eq 0xEF -and $raw[1] -eq 0xBB -and $raw[2] -eq 0xBF
+                            $enc = New-Object Text.UTF8Encoding($hadBom)   # keep the site's BOM / no-BOM choice
+                            [IO.File]::WriteAllText($asrLive, $newText, $enc)
+                            S "    Added the voice-command retry extension 5604 (vosk_asr_retry) from this version's default; the rest of the file is unchanged."
+                            Write-Log "00_asr.xml: added vosk_asr_retry (5604)"
+                        } else {
+                            S "    NOTE: could not add the retry extension 5604 (no </include> in the file). Voice-command retries stay off until it is added."
+                        }
+                    }
+                } catch {
+                    S "    NOTE: could not add the retry extension 5604 ($($_.Exception.Message)). Voice-command retries stay off until it is added."
+                    Write-Log "WARN 00_asr.xml retry merge: $($_.Exception.Message)"
+                }
             }
         } elseif ($Upgrading) {
             S "  00_asr.xml (ASR dialplan): WARNING - the previous file could not be saved; this version's default is installed."
@@ -111,6 +141,22 @@ try {
         S "  'Install the bundled Vosk ASR engine', or point conf\autoload_configs\vosk.conf.xml at a Vosk server elsewhere."
     }
     if (Test-Path -LiteralPath $history) { S "  Replaced/previous files saved to: $history" }
+
+    # --- ASR audio folder (Communicator AsrOptions.xml SaveAudio / SaveAudioDir default) -------------------------
+    # Saved recognition audio is beltpack users' speech: the folder is created once with access limited to SYSTEM
+    # (mod_vosk writes), Administrators and IIS_IUSRS (the Communicator app pool deletes / prunes). An existing folder
+    # and its permissions are left alone.
+    $audioDir = Join-Path $AppDir 'asr-audio'
+    try {
+        if (-not (Test-Path -LiteralPath $audioDir)) {
+            New-Item -ItemType Directory -Path $audioDir -Force | Out-Null
+            & icacls.exe $audioDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-568:(OI)(CI)M' | Out-Null
+            S "  ASR audio folder: created $audioDir (SYSTEM, Administrators: full; IIS_IUSRS: modify; no other access)."
+        } else {
+            S "  ASR audio folder: $audioDir exists - left unchanged."
+        }
+        S "    Used only when Communicator's AsrOptions.xml has <SaveAudio>true</SaveAudio> (off by default)."
+    } catch { S "  ASR audio folder: ERROR $($_.Exception.Message)"; Write-Log "ERROR asr-audio: $($_.Exception.Message)" }
 
     # --- vars.xml addresses (set from the IP page by SetIP.bat) ----------------------------------------------
     S ""

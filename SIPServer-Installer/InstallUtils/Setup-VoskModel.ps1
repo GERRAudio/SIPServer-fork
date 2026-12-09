@@ -15,8 +15,15 @@
       zip missing/bad, no disk space, extraction error -> left as it is, and the summary says how to install by hand
     (Text files that differ only in line endings count as matching.)
 
-    Model used by the service: if the service previously ran another model (e.g. vosk-model-en-us-0.22, set by
-    VOSKModelChangeTOBIGONE.bat) and that model is still complete, it is kept. Otherwise the bundled model is used.
+    Selected model (-SelectedModel, from the "Vosk model" list on the options page or VOSK_MODEL=<folder name> on the
+    msiexec command line; 'keep' or empty = no choice): if models\<name> is not complete yet, it is installed from
+    <name>.zip found next to the setup file (the MSI's folder, or its VoskModels subfolder) or in Vosk\model_package.
+    Recommended for noisy sites: vosk-model-en-us-0.22-lgraph (the build puts its zip in VoskModels next to the MSI).
+
+    Model used by the service: the selected model when it is complete. Otherwise, if the service previously ran another
+    model (e.g. set by Set-VoskModel.ps1 / VOSKModelChangeTOBIGONE.bat) and that model is still complete, it is kept.
+    Otherwise the bundled model is used. The summary warns when the model has a static graph (HCLG.fst only, e.g. the
+    full vosk-model-en-us-0.22): Vosk ignores the grammar with such a model.
     The service is then started and the script waits until the server listens on its port.
 
     Appends a "VOSK ASR MODEL AND SERVICE" section to -SummaryPath (UTF-16, written earlier by
@@ -28,7 +35,9 @@ param(
     [string]$HistoryRoot = 'C:\inetpub\SIPServerConfigBackup',
     [string]$SummaryPath = 'C:\inetpub\SIPServerConfigBackup\InstallSummary.txt',
     [int]$DefaultPort = 2700,
-    [string]$ServiceName = 'VoskASR'
+    [string]$ServiceName = 'VoskASR',
+    [string]$SelectedModel = '',
+    [string]$MsiPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -59,6 +68,46 @@ function Test-ModelComplete([string]$dir) {
     $has = { param($r) Test-Path -LiteralPath (Join-Path $dir $r) -PathType Leaf }
     return (& $has 'conf\model.conf') -and (& $has 'am\final.mdl') -and
            ((& $has 'graph\HCLG.fst') -or ((& $has 'graph\HCLr.fst') -and (& $has 'graph\Gr.fst')))
+}
+
+# 'dynamic' (HCLr.fst + Gr.fst: runtime grammar honoured), 'static' (HCLG.fst only: Vosk ignores the grammar), or ''
+function Get-GraphKind([string]$dir) {
+    if (Test-Path -LiteralPath (Join-Path $dir 'graph\HCLr.fst') -PathType Leaf) { return 'dynamic' }
+    if (Test-Path -LiteralPath (Join-Path $dir 'graph\HCLG.fst') -PathType Leaf) { return 'static' }
+    return ''
+}
+
+# Installs models\<name> from <name>.zip (staging folder, completeness check, previous folder kept as .previous).
+# Returns $null on success, else the reason.
+function Install-ModelFromZip([string]$name, [string]$zipFile) {
+    $target = Join-Path $modelsDir $name
+    $staging = Join-Path $modelsDir '.setup-staging'
+    $z = $null
+    try {
+        try { $z = [IO.Compression.ZipFile]::OpenRead($zipFile) } catch { return "the zip is unreadable ($($_.Exception.Message))" }
+        if (-not ($z.Entries | Where-Object { $_.FullName -eq "$name/am/final.mdl" })) { return "the zip does not contain $name/am/final.mdl" }
+        $need = ($z.Entries | Measure-Object Length -Sum).Sum
+        $z.Dispose(); $z = $null
+        $free = (New-Object IO.DriveInfo([IO.Path]::GetPathRoot($voskDir))).AvailableFreeSpace
+        if ($free -lt $need * 1.2) { return "not enough disk space ($([math]::Round($free/1MB)) MB free, $([math]::Round($need/1MB)) MB needed)" }
+        if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+        New-Item -ItemType Directory -Path $staging -Force | Out-Null
+        [IO.Compression.ZipFile]::ExtractToDirectory($zipFile, $staging)
+        $extracted = Join-Path $staging $name
+        if (-not (Test-ModelComplete $extracted)) { return "the extracted model is incomplete" }
+        if (Test-Path -LiteralPath $target) {
+            $previous = "$target.previous"
+            if (Test-Path -LiteralPath $previous) { Remove-Item -LiteralPath $previous -Recurse -Force }
+            Move-Item -LiteralPath $target -Destination $previous
+        }
+        Move-Item -LiteralPath $extracted -Destination $target
+        return $null
+    } catch {
+        return $_.Exception.Message
+    } finally {
+        if ($z) { $z.Dispose() }
+        if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 function Get-StreamHash([IO.Stream]$s) {
@@ -161,6 +210,41 @@ try {
         if (Test-Path -LiteralPath $stg) { Remove-Item -LiteralPath $stg -Recurse -Force -ErrorAction SilentlyContinue }
     }
 
+    # --- 1b. Model selected on the options page / VOSK_MODEL --------------------------------------------------
+    $selectedReady = $null
+    $sel = $SelectedModel.Trim()
+    if ($sel -and $sel -ne 'keep') {
+        if ($sel -notmatch '^[A-Za-z0-9._-]+$') {
+            S "  Selected model '$sel': not a valid model folder name - ignored."
+        } else {
+            $selDir = Join-Path $modelsDir $sel
+            if (Test-ModelComplete $selDir) {
+                S "  Selected model ${sel}: already installed."
+                $selectedReady = $selDir
+            } else {
+                $setupDir = if ($MsiPath) { Split-Path -Parent $MsiPath } else { '' }
+                $candidates = @()
+                if ($setupDir) { $candidates += (Join-Path $setupDir "$sel.zip"), (Join-Path $setupDir "VoskModels\$sel.zip") }
+                $candidates += (Join-Path $voskDir "model_package\$sel.zip")
+                $zipFound = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+                Write-Log "selected model '$sel': zip candidates $($candidates -join '; ') -> '$zipFound'"
+                if (-not $zipFound) {
+                    S "  Selected model ${sel}: NOT INSTALLED - $sel.zip was not found next to the setup file (or in its VoskModels folder)."
+                    S "    Copy $sel.zip next to the MSI (or into VoskModels beside it) and run setup again, or extract it by hand"
+                    S "    to $selDir and run $AppDir\Set-VoskModel.ps1 -Model $sel."
+                } else {
+                    $err = Install-ModelFromZip $sel $zipFound
+                    if ($err) {
+                        S "  Selected model ${sel}: COULD NOT BE INSTALLED from $zipFound - $err."
+                    } else {
+                        S "  Selected model ${sel}: INSTALLED from $zipFound."
+                        $selectedReady = $selDir
+                    }
+                }
+            }
+        }
+    }
+
     # --- 2. Which model the service runs -------------------------------------------------------------------
     $port = $DefaultPort
     $prevModel = ''
@@ -179,7 +263,10 @@ try {
     Write-Log "previous service model='$prevModel' port=$port options='$extraArgs'"
 
     $useModel = $bundledModel
-    if ($prevModel -and ([IO.Path]::GetFullPath($prevModel).TrimEnd('\') -ne $bundledModel)) {
+    if ($selectedReady) {
+        $useModel = $selectedReady
+        S "  Service model: $useModel (selected during setup)."
+    } elseif ($prevModel -and ([IO.Path]::GetFullPath($prevModel).TrimEnd('\') -ne $bundledModel)) {
         if (Test-ModelComplete $prevModel) {
             $useModel = [IO.Path]::GetFullPath($prevModel).TrimEnd('\')
             S "  Service model: kept the site's choice $useModel (it is complete)."
@@ -188,6 +275,13 @@ try {
         }
     } else {
         S "  Service model: $modelName (bundled)."
+    }
+    switch (Get-GraphKind $useModel) {
+        'static' {
+            S "  WARNING: $(Split-Path -Leaf $useModel) has a static graph (graph\HCLG.fst): Vosk IGNORES the voice-command grammar"
+            S "    with it, so any English word can be returned. Recommended instead: vosk-model-en-us-0.22-lgraph."
+        }
+        'dynamic' { S "  Grammar: honoured by this model (dynamic graph)." }
     }
     & $nssm set $ServiceName AppParameters "$useModel $port $extraArgs" | Out-Null
     Write-Log "nssm AppParameters='$useModel $port $extraArgs' (exit $LASTEXITCODE)"

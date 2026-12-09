@@ -93,7 +93,7 @@
 		<UI>
 			<ui:WixUI Id="WixUI_InstallDir_WithIP" InstallDirectory="AppRoot" />
 
-			<Dialog Id="ConfigOptionsDlg" Width="370" Height="270" Title="Configuration Options">
+			<Dialog Id="ConfigOptionsDlg" Width="370" Height="300" Title="Configuration Options">
 				<Control Id="Title" Type="Text" X="15" Y="15" Width="200" Height="15" Transparent="yes" NoPrefix="yes" Text="Advanced Configuration" />
 				<Control Id="Description" Type="Text" X="25" Y="30" Width="320" Height="12" Transparent="yes" NoPrefix="yes" Text="Existing configuration files in conf are kept; missing files get this version's defaults." />
 				<Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
@@ -103,12 +103,25 @@
 				<Control Id="OverwriteNote" Type="Text" X="25" Y="94" Width="320" Height="20" NoPrefix="yes" Text="Unticked = the site's file is kept. A replaced file is saved first in [AppRoot]SIPServerConfigBackup." />
 				<Control Id="InstallVoskCheckbox" Type="CheckBox" X="25" Y="116" Width="320" Height="17" Property="INSTALL_VOSK" CheckBoxValue="1" Text="Install the bundled Vosk ASR engine (small en-us model, VoskASR service)" />
 				<Control Id="InstallVoskNote" Type="Text" X="37" Y="132" Width="308" Height="20" NoPrefix="yes" Text="Note: the Vosk engine service is required for ASR to function. An existing local Vosk is always kept (ticked or not); untick only on a new server whose Vosk runs elsewhere." />
-				<Control Id="ManualTitle" Type="Text" X="25" Y="155" Width="320" Height="12" NoPrefix="yes" Text="Check by hand after setup (shown again in the summary):" />
-				<Control Id="ManualText" Type="Text" X="25" Y="167" Width="320" Height="64" NoPrefix="yes" Text="- conf\vars.xml: setIPv4 (admin / SIP) and multicastIP (AES67) - set from the addresses on the IP page.&#13;&#10;- conf\autoload_configs\event_socket.conf.xml: apply-inbound-acl names the list in acl.conf.xml.&#13;&#10;- conf\autoload_configs\acl.conf.xml: that list must allow every server that uses the event socket (e.g. the dashboard) as plain IPv4 /32 entries. Restart SIPServer after editing." />
-				<Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
-				<Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="Next" />
-				<Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="Back" />
-				<Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+				<!-- Vosk model for the VoskASR service (VOSK_MODEL, Setup-VoskModel.ps1); any folder name can also be given as
+				     VOSK_MODEL=<name> on the msiexec command line -->
+				<Control Id="VoskModelLabel" Type="Text" X="37" Y="157" Width="58" Height="12" NoPrefix="yes" Text="Vosk model:" />
+				<Control Id="VoskModelCombo" Type="ComboBox" X="95" Y="155" Width="250" Height="16" Property="VOSK_MODEL" ComboList="yes"
+						 DisableCondition="NOT INSTALL_VOSK = 1 AND NOT VOSK_EXISTING" EnableCondition="INSTALL_VOSK = 1 OR VOSK_EXISTING">
+					<ComboBox Property="VOSK_MODEL">
+						<ListItem Value="keep" Text="Keep the current model (new server: bundled small)" />
+						<ListItem Value="vosk-model-en-us-0.22-lgraph" Text="Large en-us 0.22-lgraph - recommended (zip beside setup)" />
+						<ListItem Value="vosk-model-small-en-us-0.15" Text="Small en-us 0.15 (bundled)" />
+						<ListItem Value="vosk-model-en-us-0.22" Text="Full en-us 0.22 - not recommended: ignores the grammar" />
+					</ComboBox>
+				</Control>
+				<Control Id="VoskModelNote" Type="Text" X="37" Y="173" Width="308" Height="10" NoPrefix="yes" Text="A large model is installed from its zip next to this setup file or in the VoskModels folder beside it." />
+				<Control Id="ManualTitle" Type="Text" X="25" Y="187" Width="320" Height="12" NoPrefix="yes" Text="Check by hand after setup (shown again in the summary):" />
+				<Control Id="ManualText" Type="Text" X="25" Y="199" Width="320" Height="62" NoPrefix="yes" Text="- conf\vars.xml: setIPv4 (admin / SIP) and multicastIP (AES67) - set from the addresses on the IP page.&#13;&#10;- conf\autoload_configs\event_socket.conf.xml: apply-inbound-acl names the list in acl.conf.xml.&#13;&#10;- conf\autoload_configs\acl.conf.xml: that list must allow every server that uses the event socket (e.g. the dashboard) as plain IPv4 /32 entries. Restart SIPServer after editing." />
+				<Control Id="BottomLine" Type="Line" X="0" Y="264" Width="370" Height="0" />
+				<Control Id="Next" Type="PushButton" X="236" Y="273" Width="56" Height="17" Default="yes" Text="Next" />
+				<Control Id="Back" Type="PushButton" X="180" Y="273" Width="56" Height="17" Text="Back" />
+				<Control Id="Cancel" Type="PushButton" X="304" Y="273" Width="56" Height="17" Cancel="yes" Text="Cancel">
 					<Publish Event="SpawnDialog" Value="CancelDlg" />
 				</Control>
 			</Dialog>
@@ -169,6 +182,10 @@
 		<Property Id="OVERWRITE_VOSKCONF" Secure="yes" />
 		<!-- INSTALL_VOSK 1 = install the bundled Vosk engine + VoskASR service (VoskASR feature); empty (default) = not installed -->
 		<Property Id="INSTALL_VOSK" Secure="yes" />
+		<!-- VOSK_MODEL: model folder the VoskASR service should run (Setup-VoskModel.ps1). "keep" (default) = the service's
+		     current model if complete, else the bundled small model. Another name, e.g. vosk-model-en-us-0.22-lgraph, is
+		     installed from <name>.zip next to the MSI (or in VoskModels beside it) when not installed yet. -->
+		<Property Id="VOSK_MODEL" Value="keep" Secure="yes" />
 		<!-- VOSK_EXISTING: set (to the service's ImagePath) when the VoskASR service already exists on this server.
 		     Read by AppSearch, before the previous version is removed. Keeps the Vosk feature installed and pre-ticks
 		     the checkbox. -->
@@ -193,7 +210,7 @@
 		     service, check it listens, and append the result to InstallSummary.txt (InstallUtils\Setup-VoskModel.ps1).
 		     The previous service's model (saved by BackupSIPServerConfig to SIPS_VoskPrev.txt) is kept if still complete. -->
 		<SetProperty Id="SetupVoskModel"
-					 Value='"[System64Folder]WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "[MyAppFolder]Setup-VoskModel.ps1" -AppDir "[MyAppFolder]." -PrevParamsFile "[TempFolder]SIPS_VoskPrev.txt" -HistoryRoot "[AppRoot]SIPServerConfigBackup" -SummaryPath "[AppRoot]SIPServerConfigBackup\InstallSummary.txt"'
+					 Value='"[System64Folder]WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "[MyAppFolder]Setup-VoskModel.ps1" -AppDir "[MyAppFolder]." -PrevParamsFile "[TempFolder]SIPS_VoskPrev.txt" -HistoryRoot "[AppRoot]SIPServerConfigBackup" -SummaryPath "[AppRoot]SIPServerConfigBackup\InstallSummary.txt" -SelectedModel "[VOSK_MODEL]" -MsiPath "[OriginalDatabase]"'
 					 Before="SetupVoskModel"
 					 Sequence="execute" />
 		<CustomAction Id="SetupVoskModel" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
@@ -486,6 +503,10 @@
 			</Component>
 			<Component Id="SetupVoskModelScript" Guid="0C7E2B91-5F4A-4E3D-9B6C-8A1D2E3F4B60">
 				<File Id="SetupVoskModelPs1" Source="$(var.IconsEtcHarvestDir)\Setup-VoskModel.ps1" KeyPath="yes" />
+			</Component>
+			<!-- Manual model switch / list (also used by Vosk\VOSKModelChangeTOBIGONE.bat and TOsmall.bat) -->
+			<Component Id="SetVoskModelScript" Guid="9E4B7C2A-3D61-4F85-B0A7-6C2E8D1F5A93">
+				<File Id="SetVoskModelPs1" Source="$(var.IconsEtcHarvestDir)\Set-VoskModel.ps1" KeyPath="yes" />
 			</Component>
 			<Component Id="StartSIPServerScript" Guid="5D8A3C61-2B7E-4F94-A0C5-9E6B1D7F3A28">
 				<File Id="StartSIPServerPs1" Source="$(var.IconsEtcHarvestDir)\Start-SIPServer.ps1" KeyPath="yes" />

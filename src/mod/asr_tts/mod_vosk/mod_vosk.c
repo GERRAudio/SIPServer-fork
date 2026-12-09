@@ -4,12 +4,18 @@
  *
  * mod_vosk - Speech recognition using Vosk server (Windows x64 port)
  Threaded version - 2026-11-05 - eliminates clicks - but uses a bigger buffer  not deployed
+ 2026-12-09: 127-tap polyphase decimating FIR (vosk_fir.h, replaces the 13-tap filter that aliased >8 kHz noise),
+             WebSocket sends serialised by a send mutex with a bounded partial-send loop (the socket is non-blocking),
+             optional per-call audio retention (asr_json_param_vosk_save_audio=<path.wav>), version logged at load.
+ 2026-12-09b: endpoint-ignore-words - filler-only partials ("the" from the lgraph model on line noise) no longer
+              trigger the forced final that cut the listen short ~2.6 s after "Ready".
  */
 
-static char *version_date = "2026-11-30";
+static char *version_date = "2026-12-09b";
 
 #define __PRETTY_FUNCTION__ __func__
 #include <switch.h>
+#include "vosk_fir.h"
 #ifndef _MSC_VER
 #include <netinet/tcp.h>
 #endif
@@ -48,6 +54,9 @@ static struct {
 	/* Longer forced-final timeout while the phrase is clearly unfinished (see vosk_phrase_incomplete) */
 	int endpoint_incomplete_ms;
 	char *endpoint_incomplete_words; /* " w1 w2 ... " (padded with spaces, lower case) */
+	/* Partials made only of these words do not count as speech for the forced-final endpoint: the large lgraph model
+	 * returns "the" on line noise / silence, which ended the listen ~2.6 s after "Ready" (found 9 Dec) */
+	char *endpoint_ignore_words; /* " w1 w2 ... " (padded with spaces, lower case) */
 	int speech_complete_timeout;
 	char *recognition_words;
 	float min_confidence;
@@ -68,10 +77,19 @@ typedef struct {
 	char *last_partial;
 	switch_time_t last_partial_time;
 
-	int16_t fir_hist[12];
+	/* 48 -> 16 kHz decimating filter state (history + phase carried across frames, see vosk_fir.h) */
+	vosk_fir_state_t fir;
 
-	int16_t remainder[2];
-	int remainder_len;
+	/* Serialises every WebSocket send (audio, config, pong, close): the read thread answers pings while the media
+	 * thread sends audio, and a frame must never be interleaved with another */
+	switch_mutex_t *send_mutex;
+
+	/* Optional audio retention (asr_json_param_vosk_save_audio): 16 kHz audio exactly as sent to Vosk, kept in
+	 * memory (at most VOSK_SAVE_MAX_SAMPLES) and written by a pool thread after close */
+	char *save_path;
+	int16_t *save_buf;
+	switch_size_t save_len;
+	unsigned long long save_dropped;
 
 	/* Despike (5-point Hampel-style) state: last 4 RAW input samples, plus counters */
 	int16_t desp_hist[4];
@@ -98,126 +116,167 @@ typedef struct {
  * WebSocket frame helpers
  * ---------------------------------------------------------------------- */
 
-static switch_status_t ws_send_binary(switch_socket_t *sock, const char *payload, switch_size_t payload_len)
+/* Sends all len bytes. The socket is non-blocking after the handshake (timeout 0), so a send can be partial or return
+ * EAGAIN: loop until everything is out, giving up after WS_IO_TIMEOUT_US (a stalled Vosk server must not hold the
+ * media thread). A frame that is cut short leaves the stream unusable, so any failure ends the recognition. */
+static switch_status_t ws_send_all(switch_socket_t *sock, const char *buf, switch_size_t len)
 {
-	unsigned char hdr[8];
-	unsigned char mask[4];
-	char stack_masked[2048];
-	char *masked = stack_masked;
-	switch_size_t hlen, slen;
+	switch_time_t deadline = switch_micro_time_now() + WS_IO_TIMEOUT_US;
 
-	if (!sock || !payload || payload_len == 0) return SWITCH_STATUS_FALSE;
-	if (payload_len > 65535) return SWITCH_STATUS_FALSE;
+	while (len > 0) {
+		switch_size_t n = len;
+		switch_status_t st = switch_socket_send(sock, buf, &n);
 
-	if (payload_len > sizeof(stack_masked)) {
-		masked = (char *)malloc(payload_len);
-		if (!masked) return SWITCH_STATUS_MEMERR;
+		if (n > 0 && n <= len) {
+			buf += n;
+			len -= n;
+			if (len == 0) break;
+		}
+		if (st == SWITCH_STATUS_SUCCESS && n > 0) continue;
+		if (st != SWITCH_STATUS_SUCCESS && !VOSK_IS_EAGAIN(st)) return SWITCH_STATUS_GENERR;
+		if (switch_micro_time_now() > deadline) return SWITCH_STATUS_TIMEOUT;
+		switch_sleep(1000);
 	}
-
-	mask[0] = (unsigned char)(rand() & 0xFF);
-	mask[1] = (unsigned char)(rand() & 0xFF);
-	mask[2] = (unsigned char)(rand() & 0xFF);
-	mask[3] = (unsigned char)(rand() & 0xFF);
-
-	hdr[0] = 0x82;
-	hdr[1] = 0xFE;
-	hdr[2] = (unsigned char)((payload_len >> 8) & 0xFF);
-	hdr[3] = (unsigned char)(payload_len & 0xFF);
-	hdr[4] = mask[0];
-	hdr[5] = mask[1];
-	hdr[6] = mask[2];
-	hdr[7] = mask[3];
-
-	for (switch_size_t i = 0; i < payload_len; i++) masked[i] = payload[i] ^ mask[i % 4];
-
-	hlen = 8;
-	if (switch_socket_send(sock, (char *)hdr, &hlen) != SWITCH_STATUS_SUCCESS) {
-		if (masked != stack_masked) free(masked);
-		return SWITCH_STATUS_GENERR;
-	}
-
-	slen = payload_len;
-	if (switch_socket_send(sock, masked, &slen) != SWITCH_STATUS_SUCCESS) {
-		if (masked != stack_masked) free(masked);
-		return SWITCH_STATUS_GENERR;
-	}
-
-	if (masked != stack_masked) free(masked);
 	return SWITCH_STATUS_SUCCESS;
 }
 
-static switch_status_t ws_send_text(switch_socket_t *sock, const char *text)
+/* Builds one complete masked client frame (header + payload) and sends it under send_mutex, so frames from the media
+ * thread (audio, config, close) and the read thread (pong) are never interleaved. */
+static switch_status_t ws_send_frame(switch_socket_t *sock, switch_mutex_t *send_mutex, unsigned char opcode,
+									 const char *payload, switch_size_t plen)
 {
-	switch_size_t tlen = strlen(text);
-	unsigned char hdr[8];
+	char stack_frame[2048 + 8];
+	char *frame = stack_frame;
 	unsigned char mask[4];
-	char *masked = NULL;
-	switch_size_t hlen, slen;
+	switch_size_t hlen, i;
+	switch_status_t st;
 
-	if (tlen > 65535) return SWITCH_STATUS_FALSE;
+	if (!sock || (plen > 0 && !payload) || plen > 65535) return SWITCH_STATUS_FALSE;
+	if (plen + 8 > sizeof(stack_frame)) {
+		frame = (char *)malloc(plen + 8);
+		if (!frame) return SWITCH_STATUS_MEMERR;
+	}
 
 	mask[0] = (unsigned char)(rand() & 0xFF);
 	mask[1] = (unsigned char)(rand() & 0xFF);
 	mask[2] = (unsigned char)(rand() & 0xFF);
 	mask[3] = (unsigned char)(rand() & 0xFF);
 
-	hdr[0] = 0x81;
-	if (tlen <= 125) {
-		hdr[1] = (unsigned char)(0x80 | tlen);
-		hdr[2] = mask[0];
-		hdr[3] = mask[1];
-		hdr[4] = mask[2];
-		hdr[5] = mask[3];
-		hlen = 6;
+	((unsigned char *)frame)[0] = (unsigned char)(0x80 | opcode);
+	if (plen <= 125) {
+		((unsigned char *)frame)[1] = (unsigned char)(0x80 | plen);
+		hlen = 2;
 	} else {
-		hdr[1] = 0xFE;
-		hdr[2] = (unsigned char)((tlen >> 8) & 0xFF);
-		hdr[3] = (unsigned char)(tlen & 0xFF);
-		hdr[4] = mask[0];
-		hdr[5] = mask[1];
-		hdr[6] = mask[2];
-		hdr[7] = mask[3];
-		hlen = 8;
+		((unsigned char *)frame)[1] = (unsigned char)(0x80 | 126); /* 16-bit extended length, masked */
+		((unsigned char *)frame)[2] = (unsigned char)((plen >> 8) & 0xFF);
+		((unsigned char *)frame)[3] = (unsigned char)(plen & 0xFF);
+		hlen = 4;
 	}
+	memcpy(frame + hlen, mask, 4);
+	hlen += 4;
+	for (i = 0; i < plen; i++) frame[hlen + i] = (char)(payload[i] ^ mask[i % 4]);
 
-	masked = (char *)malloc(tlen);
-	if (!masked) return SWITCH_STATUS_MEMERR;
-	for (switch_size_t i = 0; i < tlen; i++) masked[i] = text[i] ^ mask[i % 4];
+	if (send_mutex) switch_mutex_lock(send_mutex);
+	st = ws_send_all(sock, frame, hlen + plen);
+	if (send_mutex) switch_mutex_unlock(send_mutex);
 
-	slen = tlen;
-	if (switch_socket_send(sock, (char *)hdr, &hlen) != SWITCH_STATUS_SUCCESS ||
-		switch_socket_send(sock, masked, &slen) != SWITCH_STATUS_SUCCESS) {
-		free(masked);
-		return SWITCH_STATUS_GENERR;
-	}
-	free(masked);
-	return SWITCH_STATUS_SUCCESS;
+	if (frame != stack_frame) free(frame);
+	return st;
 }
 
-static switch_status_t ws_send_pong(switch_socket_t *sock, const char *payload, switch_size_t plen)
+static switch_status_t ws_send_binary(switch_socket_t *sock, switch_mutex_t *send_mutex, const char *payload,
+									  switch_size_t payload_len)
 {
-	unsigned char frame[6 + 125];
-	unsigned char mask[4];
-	switch_size_t flen;
+	if (!payload || payload_len == 0) return SWITCH_STATUS_FALSE;
+	return ws_send_frame(sock, send_mutex, WS_OP_BINARY, payload, payload_len);
+}
 
-	if (!sock || plen > 125) return SWITCH_STATUS_FALSE;
+static switch_status_t ws_send_text(switch_socket_t *sock, switch_mutex_t *send_mutex, const char *text)
+{
+	return ws_send_frame(sock, send_mutex, WS_OP_TEXT, text, strlen(text));
+}
 
-	mask[0] = (unsigned char)(rand() & 0xFF);
-	mask[1] = (unsigned char)(rand() & 0xFF);
-	mask[2] = (unsigned char)(rand() & 0xFF);
-	mask[3] = (unsigned char)(rand() & 0xFF);
+static switch_status_t ws_send_pong(switch_socket_t *sock, switch_mutex_t *send_mutex, const char *payload,
+									switch_size_t plen)
+{
+	if (plen > 125) return SWITCH_STATUS_FALSE;
+	return ws_send_frame(sock, send_mutex, WS_OP_PONG, payload, plen);
+}
 
-	frame[0] = (unsigned char)(0x80 | WS_OP_PONG);
-	frame[1] = (unsigned char)(0x80 | plen);
-	frame[2] = mask[0];
-	frame[3] = mask[1];
-	frame[4] = mask[2];
-	frame[5] = mask[3];
-	for (switch_size_t i = 0; i < plen; i++) frame[6 + i] = (unsigned char)payload[i] ^ mask[i % 4];
+/* -------------------------------------------------------------------------
+ * Audio retention: WAV writer (runs on a FreeSWITCH pool thread, never on the media thread)
+ * ---------------------------------------------------------------------- */
+#define VOSK_SAVE_MAX_SAMPLES (16000 * 15) /* 15 s at 16 kHz = 480 KB per call */
 
-	flen = 6 + plen;
-	return (switch_socket_send(sock, (char *)frame, &flen) == SWITCH_STATUS_SUCCESS) ? SWITCH_STATUS_SUCCESS
-																					 : SWITCH_STATUS_GENERR;
+typedef struct {
+	char *path;
+	int16_t *buf;
+	switch_size_t n;
+} vosk_wav_job_t;
+
+static volatile int vosk_wav_warned = 0;
+
+static void vosk_put_le(unsigned char *p, uint32_t v, int bytes)
+{
+	int i;
+	for (i = 0; i < bytes; i++) p[i] = (unsigned char)((v >> (8 * i)) & 0xFF);
+}
+
+static void *SWITCH_THREAD_FUNC vosk_wav_writer(switch_thread_t *thread, void *obj)
+{
+	vosk_wav_job_t *job = (vosk_wav_job_t *)obj;
+	char *tmp = switch_mprintf("%s.part", job->path);
+	unsigned char h[44];
+	uint32_t data_bytes = (uint32_t)(job->n * sizeof(int16_t));
+	FILE *f = tmp ? fopen(tmp, "wb") : NULL;
+	int ok = 0;
+
+	if (f) {
+		memcpy(h, "RIFF", 4);
+		vosk_put_le(h + 4, 36 + data_bytes, 4);
+		memcpy(h + 8, "WAVEfmt ", 8);
+		vosk_put_le(h + 16, 16, 4);			/* fmt chunk size */
+		vosk_put_le(h + 20, 1, 2);			/* PCM */
+		vosk_put_le(h + 22, 1, 2);			/* mono */
+		vosk_put_le(h + 24, 16000, 4);		/* sample rate */
+		vosk_put_le(h + 28, 16000 * 2, 4);	/* byte rate */
+		vosk_put_le(h + 32, 2, 2);			/* block align */
+		vosk_put_le(h + 34, 16, 2);			/* bits per sample */
+		memcpy(h + 36, "data", 4);
+		vosk_put_le(h + 40, data_bytes, 4);
+		ok = fwrite(h, 1, sizeof(h), f) == sizeof(h) && fwrite(job->buf, 1, data_bytes, f) == data_bytes;
+		ok = (fclose(f) == 0) && ok;
+		/* written under a .part name and renamed, so a reader never sees a half-written file */
+		if (ok) {
+			remove(job->path);
+			ok = rename(tmp, job->path) == 0;
+		}
+		if (!ok) remove(tmp);
+	}
+	if (!ok && !vosk_wav_warned) {
+		vosk_wav_warned = 1; /* logged once per process; later failures are silent */
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "mod_vosk: could not write saved audio %s (folder missing or no permission?) - further "
+						  "failures are not logged\n",
+						  job->path);
+	}
+	switch_safe_free(tmp);
+	free(job->buf);
+	free(job->path);
+	free(job);
+	return NULL;
+}
+
+/* A save path from the channel variable: an absolute-looking .wav path, no "..", sane length */
+static int vosk_save_path_ok(const char *p)
+{
+	size_t l;
+	if (zstr(p)) return 0;
+	l = strlen(p);
+	if (l < 8 || l > 1000) return 0;
+	if (strcasecmp(p + l - 4, ".wav")) return 0;
+	if (strstr(p, "..")) return 0;
+	return 1;
 }
 
 static switch_status_t ws_recv_exact(switch_socket_t *sock, char *buf, switch_size_t want)
@@ -406,7 +465,7 @@ static void *SWITCH_THREAD_FUNC vosk_read_thread(switch_thread_t *thread, void *
 
 		case WS_OP_PING:
 			/* Sending PONG is fast enough to do without locking, ws_send_pong is self-contained */
-			ws_send_pong(vosk->ws, vosk->rx_buf, n);
+			ws_send_pong(vosk->ws, vosk->send_mutex, vosk->rx_buf, n);
 			break;
 
 		case WS_OP_CLOSE:
@@ -443,6 +502,7 @@ static switch_status_t vosk_asr_open(switch_asr_handle_t *ah, const char *codec,
 	ah->private_info = vosk;
 
 	switch_mutex_init(&vosk->mutex, SWITCH_MUTEX_NESTED, ah->memory_pool);
+	switch_mutex_init(&vosk->send_mutex, SWITCH_MUTEX_NESTED, ah->memory_pool);
 	vosk->handshake_done = 0;
 	vosk->result = NULL;
 	vosk->read_thread = NULL;
@@ -457,12 +517,16 @@ static switch_status_t vosk_asr_open(switch_asr_handle_t *ah, const char *codec,
 	vosk->frag_len = 0;
 	vosk->frag_cap = 0;
 	vosk->frag_active = 0;
-	memset(vosk->fir_hist, 0, sizeof(vosk->fir_hist));
+	vosk_fir_reset(&vosk->fir);
 
 	vosk->extra_words = NULL;
 	vosk->config_sent = 0;
 
-	vosk->remainder_len = 0;
+	vosk->save_path = NULL;
+	vosk->save_buf = NULL;
+	vosk->save_len = 0;
+	vosk->save_dropped = 0;
+
 	memset(vosk->desp_hist, 0, sizeof(vosk->desp_hist));
 	vosk->desp_replaced = 0;
 	vosk->desp_total = 0;
@@ -650,7 +714,7 @@ static switch_status_t vosk_send_config(vosk_t *vosk)
 	// Log the final JSON string to verify CDATA parsed correctly
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "mod_vosk: final JSON config payload:\n%s\n", cfg_json);
 
-	if (ws_send_text(vosk->ws, cfg_json) != SWITCH_STATUS_SUCCESS) {
+	if (ws_send_text(vosk->ws, vosk->send_mutex, cfg_json) != SWITCH_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "mod_vosk: failed to send config JSON\n");
 		status = SWITCH_STATUS_GENERR;
 		goto done;
@@ -688,13 +752,40 @@ static switch_status_t vosk_asr_close(switch_asr_handle_t *ah, switch_asr_flag_t
 
 	switch_mutex_lock(vosk->mutex);
 	if (vosk->ws) {
-		if (vosk->handshake_done) {
-			unsigned char close_hdr[6] = {0x88, 0x80, 0x00, 0x00, 0x00, 0x00};
-			switch_size_t cl = 6;
-			switch_socket_send(vosk->ws, (char *)close_hdr, &cl);
-		}
+		if (vosk->handshake_done) { ws_send_frame(vosk->ws, vosk->send_mutex, WS_OP_CLOSE, NULL, 0); }
 		switch_socket_close(vosk->ws);
 		vosk->ws = NULL;
+	}
+
+	/* Saved audio: hand the buffer to a pool thread that writes the WAV, so disk speed never stalls this thread */
+	if (vosk->save_buf) {
+		vosk_wav_job_t *job = NULL;
+		switch_thread_data_t *td = NULL;
+
+		if (vosk->save_path && vosk->save_len > 0 && (job = (vosk_wav_job_t *)calloc(1, sizeof(*job))) &&
+			(job->path = strdup(vosk->save_path)) && (td = (switch_thread_data_t *)calloc(1, sizeof(*td)))) {
+			job->buf = vosk->save_buf;
+			job->n = vosk->save_len;
+			vosk->save_buf = NULL;
+			td->func = vosk_wav_writer;
+			td->obj = job;
+			td->alloc = 1; /* the pool frees td */
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "mod_vosk: saving %u ms of audio to %s%s\n",
+							  (unsigned)(job->n / 16), job->path, vosk->save_dropped ? " (truncated at 15 s)" : "");
+			if (switch_thread_pool_launch_thread(&td) != SWITCH_STATUS_SUCCESS) {
+				vosk->save_buf = job->buf; /* not launched: freed below */
+				free(job->path);
+				free(job);
+				switch_safe_free(td);
+			}
+		} else {
+			if (job) {
+				switch_safe_free(job->path);
+				free(job);
+			}
+		}
+		switch_safe_free(vosk->save_buf);
+		vosk->save_len = 0;
 	}
 
 	switch_set_flag(ah, SWITCH_ASR_FLAG_CLOSED);
@@ -807,62 +898,36 @@ static switch_status_t vosk_asr_feed(switch_asr_handle_t *ah, void *data, unsign
 			vosk->desp_total += (unsigned long long)in_sample_count;
 		}
 
-		int total_in_samples = vosk->remainder_len + in_sample_count;
-
-		if (total_in_samples < 3) {
-			for (int i = 0; i < in_sample_count; i++) { vosk->remainder[vosk->remainder_len++] = in_samples[i]; }
-			switch_mutex_unlock(vosk->mutex);
-			return SWITCH_STATUS_SUCCESS;
-		}
-
-		int out_sample_count = total_in_samples / 3;
-		int processed_in_samples = out_sample_count * 3;
-		switch_size_t out_bytes = (switch_size_t)(out_sample_count * sizeof(int16_t));
-		int16_t new_hist[12];
-
+		/* 48 -> 16 kHz: 127-tap linear-phase low-pass, only the kept samples computed (vosk_fir.h) */
 		int16_t *out_samples = vosk->out_buffer;
+		int out_cap = (int)(vosk->out_max_len / sizeof(int16_t));
 
-		static const float FILTER_TAPS[13] = {-0.0030f, -0.0090f, -0.0124f, 0.0220f,  0.1187f,	0.2375f, 0.2924f,
-											  0.2375f,	0.1187f,  0.0220f,	-0.0124f, -0.0090f, -0.0030f};
-
-#define GET_IN_SAMPLE(idx)                                                                                             \
-	((idx) < vosk->remainder_len ? vosk->remainder[(idx)] : in_samples[(idx) - vosk->remainder_len])
-
-		if (out_bytes > vosk->out_max_len) {
+		if (in_sample_count / VOSK_FIR_DECIM + 1 > out_cap) {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
 							  "mod_vosk: frame of %u bytes exceeds output buffer, dropped\n", len);
 			switch_mutex_unlock(vosk->mutex);
 			return SWITCH_STATUS_SUCCESS;
 		}
 
-		for (int s = 0; s < out_sample_count; s++) {
-			float filtered = 0.0f;
-			int base = s * 3;
+		int out_sample_count = vosk_fir_process(&vosk->fir, in_samples, in_sample_count, out_samples, out_cap);
+		switch_size_t out_bytes = (switch_size_t)(out_sample_count * sizeof(int16_t));
 
-			for (int tap = 0; tap < 13; tap++) {
-				int k = base + tap;
-				int16_t sample = (k < 12) ? vosk->fir_hist[k] : GET_IN_SAMPLE(k - 12);
-				filtered += (float)sample * FILTER_TAPS[tap];
+		if (out_sample_count == 0) {
+			switch_mutex_unlock(vosk->mutex);
+			return SWITCH_STATUS_SUCCESS;
+		}
+
+		/* Audio retention: keep exactly what is sent to Vosk, bounded; never fails the call */
+		if (vosk->save_path) {
+			if (!vosk->save_buf) vosk->save_buf = (int16_t *)malloc(VOSK_SAVE_MAX_SAMPLES * sizeof(int16_t));
+			if (vosk->save_buf) {
+				switch_size_t room = VOSK_SAVE_MAX_SAMPLES - vosk->save_len;
+				switch_size_t take = (switch_size_t)out_sample_count < room ? (switch_size_t)out_sample_count : room;
+				memcpy(vosk->save_buf + vosk->save_len, out_samples, take * sizeof(int16_t));
+				vosk->save_len += take;
+				vosk->save_dropped += (unsigned long long)(out_sample_count - take);
 			}
-
-			if (filtered > 32767.0f)
-				filtered = 32767.0f;
-			else if (filtered < -32768.0f)
-				filtered = -32768.0f;
-			out_samples[s] = (int16_t)filtered;
 		}
-
-		for (int k = 0; k < 12; k++) {
-			int src = processed_in_samples + k;
-			new_hist[k] = (src < 12) ? vosk->fir_hist[src] : GET_IN_SAMPLE(src - 12);
-		}
-		memcpy(vosk->fir_hist, new_hist, sizeof(new_hist));
-
-		int new_remainder_len = total_in_samples - processed_in_samples;
-		for (int i = 0; i < new_remainder_len; i++) { vosk->remainder[i] = GET_IN_SAMPLE(processed_in_samples + i); }
-		vosk->remainder_len = new_remainder_len;
-
-#undef GET_IN_SAMPLE
 
 		if (globals.debug_pcm) {
 			char fname_out[256];
@@ -874,7 +939,7 @@ static switch_status_t vosk_asr_feed(switch_asr_handle_t *ah, void *data, unsign
 			}
 		}
 
-		switch_status_t sr = ws_send_binary(vosk->ws, (const char *)out_samples, out_bytes);
+		switch_status_t sr = ws_send_binary(vosk->ws, vosk->send_mutex, (const char *)out_samples, out_bytes);
 
 		if (sr != SWITCH_STATUS_SUCCESS) {
 			switch_mutex_unlock(vosk->mutex);
@@ -912,6 +977,19 @@ static void vosk_asr_text_param(switch_asr_handle_t *ah, char *param, const char
 		switch_mutex_unlock(vosk->mutex);
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "mod_vosk: extra grammar words: %s\n",
 						  vosk->extra_words ? vosk->extra_words : "(none)");
+	} else if (!strcasecmp(param, "vosk_save_audio")) {
+		/* Set per call by Communicator (SaveAudio in AsrOptions.xml): the WAV path for this request's audio */
+		switch_mutex_lock(vosk->mutex);
+		if (vosk_save_path_ok(val)) {
+			vosk->save_path = switch_core_strdup(ah->memory_pool, val);
+		} else {
+			vosk->save_path = NULL;
+			if (!zstr(val)) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+								  "mod_vosk: vosk_save_audio path rejected (must be a .wav path without ..): %s\n", val);
+			}
+		}
+		switch_mutex_unlock(vosk->mutex);
 	}
 }
 static switch_status_t vosk_asr_unload_grammar(switch_asr_handle_t *ah, const char *name)
@@ -934,6 +1012,30 @@ static int vosk_word_in(const char *w, const char *const *list)
 	for (; *list; list++)
 		if (!strcasecmp(w, *list)) return 1;
 	return 0;
+}
+
+/* 1 when every word of the phrase is in endpoint-ignore-words (or [unk]): nothing real has been said yet */
+static int vosk_phrase_only_fillers(const char *phrase)
+{
+	char buf[512], key[72], *tok, *save = NULL;
+
+	if (zstr(phrase)) return 1;
+	switch_copy_string(buf, phrase, sizeof(buf));
+	switch_mutex_lock(MUTEX);
+	for (tok = strtok_s(buf, " \t", &save); tok; tok = strtok_s(NULL, " \t", &save)) {
+		if (!strcmp(tok, "[unk]")) continue;
+		if (strlen(tok) > sizeof(key) - 3 || !globals.endpoint_ignore_words) {
+			switch_mutex_unlock(MUTEX);
+			return 0;
+		}
+		switch_snprintf(key, sizeof(key), " %s ", tok);
+		if (!strstr(globals.endpoint_ignore_words, key)) {
+			switch_mutex_unlock(MUTEX);
+			return 0;
+		}
+	}
+	switch_mutex_unlock(MUTEX);
+	return 1; /* empty, [unk] only, or fillers only */
 }
 
 static int vosk_word_in_config(const char *w)
@@ -994,6 +1096,13 @@ static switch_status_t vosk_check_results_locked(vosk_t *vosk)
 		 * test above never matched, and during silence an empty "final" was forced on every 20 ms partial
 		 * (4,488 "forced final: ''" log lines 23-30 Nov). */
 		if (!partial_phrase || !*partial_phrase) {
+			if (root) cJSON_Delete(root);
+			return SWITCH_STATUS_FALSE;
+		}
+
+		/* Only filler words so far ("the" from the lgraph model on line noise): not speech, no forced final. Real words
+		 * extend the partial; silence lets the listen window run out as before. */
+		if (vosk_phrase_only_fillers(partial_phrase)) {
 			if (root) cJSON_Delete(root);
 			return SWITCH_STATUS_FALSE;
 		}
@@ -1119,6 +1228,13 @@ static switch_status_t load_config(void)
 				set_global_str(&globals.endpoint_incomplete_words, padded);
 				switch_safe_free(padded);
 			}
+			if (!strcasecmp(var, "endpoint-ignore-words")) {
+				char *padded = switch_mprintf(" %s ", val);
+				char *c;
+				for (c = padded; c && *c; c++) *c = (*c == ',') ? ' ' : (char)tolower((unsigned char)*c);
+				set_global_str(&globals.endpoint_ignore_words, padded);
+				switch_safe_free(padded);
+			}
 			if (!strcasecmp(var, "speech-complete-timeout")) globals.speech_complete_timeout = atoi(val);
 			if (!strcasecmp(var, "min-confidence")) globals.min_confidence = (float)atof(val);
 			if (!strcasecmp(var, "vad-mode")) globals.vad_mode = atoi(val);
@@ -1137,9 +1253,14 @@ done:
 		set_global_str(&globals.endpoint_incomplete_words,
 					   " conference channel connect join switch go to with in set volume mic mike ear current ");
 	}
+	if (!globals.endpoint_ignore_words) {
+		/* fillers the large models return on noise; none is a command on its own */
+		set_global_str(&globals.endpoint_ignore_words, " the a an uh um ah er hm ");
+	}
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
-					  "mod_vosk: endpoint %dms, %dms while unfinished (lead words:%s)\n", globals.endpoint_silence_ms,
-					  globals.endpoint_incomplete_ms, globals.endpoint_incomplete_words);
+					  "mod_vosk: endpoint %dms, %dms while unfinished (lead words:%s), not speech on their own:%s\n",
+					  globals.endpoint_silence_ms, globals.endpoint_incomplete_ms, globals.endpoint_incomplete_words,
+					  globals.endpoint_ignore_words);
 	if (!globals.recognition_words) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 						  "mod_vosk: 'grammar' missing from XML. Using hardcoded production defaults.\n");
@@ -1193,6 +1314,7 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_vosk_load)
 
 	globals.pool = pool;
 	switch_mutex_init(&MUTEX, SWITCH_MUTEX_NESTED, globals.pool);
+	vosk_fir_design(); /* once, before any session can feed audio */
 
 	if (switch_event_bind_removable(modname, SWITCH_EVENT_RELOADXML, NULL, event_handler, NULL, &NODE) !=
 		SWITCH_STATUS_SUCCESS) {
@@ -1216,7 +1338,11 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_vosk_load)
 	asr_interface->asr_start_input_timers = vosk_asr_start_input_timers;
 	asr_interface->asr_text_param = vosk_asr_text_param;
 
-	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "mod_vosk loaded. Server: %s\n", globals.server_url);
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
+					  "mod_vosk loaded. Version %s, server %s, 48->16 kHz FIR %d taps (Kaiser beta %.1f, cutoff %.0f Hz), "
+					  "despike threshold %d, audio retention per call (asr_json_param_vosk_save_audio)\n",
+					  version_date, globals.server_url, VOSK_FIR_TAPS, VOSK_FIR_KAISER_BETA, VOSK_FIR_CUTOFF_HZ,
+					  DESPIKE_THRESH);
 
 	return SWITCH_STATUS_SUCCESS;
 }
@@ -1229,6 +1355,7 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_vosk_shutdown)
 	switch_safe_free(globals.server_url);
 	switch_safe_free(globals.recognition_words);
 	switch_safe_free(globals.endpoint_incomplete_words);
+	switch_safe_free(globals.endpoint_ignore_words);
 	switch_mutex_unlock(MUTEX);
 
 	return SWITCH_STATUS_UNLOAD;

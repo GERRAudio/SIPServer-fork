@@ -93,4 +93,20 @@
   <Target Name="CheckVoskSmallModel" BeforeTargets="PrepareForBuild">
     <Exec Command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\BuildTools\Check-VoskModelZip.ps1&quot; -Zip &quot;$(VoskSmallModelZip)&quot;" />
   </Target>
+  <!-- Optional large model package (2026-12-09): the recommended grammar-capable model ships as its own zip, NOT inside
+       the MSI. When ..\..\Vosk\models\vosk-model-en-us-0.22-lgraph.zip exists (download it from
+       https://alphacephei.com/vosk/models/), it is checked and copied to VoskModels\ beside the built MSI. Distribute the
+       MSI together with that folder; choosing "Large en-us 0.22-lgraph" on the options page (or VOSK_MODEL=...) installs
+       it. Missing zip = warning only (the MSI still works with the bundled small model). -->
+  <PropertyGroup>
+    <VoskLargeModelZip>$(MSBuildProjectDirectory)\..\..\Vosk\models\vosk-model-en-us-0.22-lgraph.zip</VoskLargeModelZip>
+  </PropertyGroup>
+  <Target Name="CopyVoskLargeModelPackage" AfterTargets="Build">
+    <ItemGroup>
+      <_BuiltMsi Include="$(OutputPath)**\$(OutputName).msi" />
+    </ItemGroup>
+    <Warning Condition="!Exists('$(VoskLargeModelZip)')" Text="Optional Vosk model package not found: $(VoskLargeModelZip). The MSI is built without a VoskModels folder (bundled small model only)." />
+    <Exec Condition="Exists('$(VoskLargeModelZip)')" Command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\BuildTools\Check-VoskModelZip.ps1&quot; -Zip &quot;$(VoskLargeModelZip)&quot;" />
+    <Copy Condition="Exists('$(VoskLargeModelZip)')" SourceFiles="$(VoskLargeModelZip)" DestinationFolder="%(_BuiltMsi.RootDir)%(_BuiltMsi.Directory)VoskModels" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

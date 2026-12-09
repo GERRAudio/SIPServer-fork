@@ -57,6 +57,33 @@
 		</condition>
 	</extension>
 
+	<!-- 2026-12-09: single-shot retry listen. Communicator (AsrOptions.xml RetryCount > 0, RetryExtension) plays
+	     "please repeat" on a 5602 call whose result failed and then uuid_transfers that call here: ONE more
+	     play_and_detect_speech and POST, with the attempt number. Communicator counts the attempts and owns all prompts
+	     and cleanup - this extension never loops. The call is already answered, its jitterbuffer / RTP settings carry
+	     over, and the 60 s sched_hangup set in 5602 still applies. -->
+	<extension name="vosk_asr_retry">
+		<condition field="destination_number" expression="^5604$">
+			<!-- a recogniser left over from the previous attempt must not be reused (new audio-save path per attempt) -->
+			<action application="detect_speech" data="stop"/>
+			<action application="set" data="disable_break=true"/>
+			<action application="log" data="INFO [ASR 5604] retry listening beltpack=${beltpack_name} attempt=${asr_attempt}"/>
+			<action application="play_and_detect_speech" data="C:/inetpub/SIPServer/sounds/custom/asr_silence_48k.wav detect:vosk default"/>
+			<action application="set" data="disable_break=false"/>
+
+			<action application="set" data="my_post_body=${detect_speech_result}"/>
+			<action application="set" data="res=${bgapi(curl http://127.0.0.1/api/asr/voicecommand?beltpack=${beltpack_name}&amp;attempt=${asr_attempt} content-type application/json post '${my_post_body}')}"/>
+			<action application="log" data="INFO [ASR 5604] POST dispatched beltpack=${beltpack_name} attempt=${asr_attempt} job=${res} result=${my_post_body}"/>
+			<action application="detect_speech" data="stop"/>
+			<!--Play a native 48kHz silent WAV file once to lock the codec while Communicator answers -->
+			<action application="playback" data="C:/inetpub/SIPServer/sounds/custom/asr_silence_48k.wav"/>
+
+			<action application="log" data="WARNING [ASR 5604] failsafe reached: Communicator did not end the call in time beltpack=${beltpack_name} uuid=${uuid}"/>
+			<action application="playback" data="tone_stream://%(200,200,400,450);loops=3"/>
+			<action application="conference" data="asr_holding_room@default+flags{mute|waste|nomoh}"/>
+		</condition>
+	</extension>
+
 	<extension name="asr_announce_only">
 		<condition field="destination_number" expression="^5603$">
 			<action application="answer"/>
