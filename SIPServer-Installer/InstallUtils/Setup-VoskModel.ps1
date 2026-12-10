@@ -8,7 +8,11 @@
     been created by nssm. The model is NOT an MSI file: the MSI ships it as a zip in Vosk\model_package, so an
     upgrade never deletes or half-replaces a working model.
 
-    Bundled model (models\vosk-model-small-en-us-0.15), compared file by file with the bundled zip:
+    Supported models: only models with a run-time grammar (graph\HCLr.fst + Gr.fst). Production model:
+    vosk-model-en-us-0.22-lgraph (its zip ships in VoskModels next to the MSI). Backup model: the bundled
+    vosk-model-small-en-us-0.15.
+
+    Bundled backup model (models\vosk-model-small-en-us-0.15), compared file by file with the bundled zip:
       matches           -> left alone
       missing           -> installed from the zip
       incomplete/differs-> replaced from the zip; the previous folder is kept as <name>.previous
@@ -18,12 +22,13 @@
     Selected model (-SelectedModel, from the "Vosk model" list on the options page or VOSK_MODEL=<folder name> on the
     msiexec command line; 'keep' or empty = no choice): if models\<name> is not complete yet, it is installed from
     <name>.zip found next to the setup file (the MSI's folder, or its VoskModels subfolder) or in Vosk\model_package.
-    Recommended for noisy sites: vosk-model-en-us-0.22-lgraph (the build puts its zip in VoskModels next to the MSI).
+    On a NEW server (no VoskASR service before this setup) 'keep' means the production model
+    vosk-model-en-us-0.22-lgraph; when its zip is not found, the bundled small backup model is used.
 
     Model used by the service: the selected model when it is complete. Otherwise, if the service previously ran another
     model (e.g. set by Set-VoskModel.ps1 / VOSKModelChangeTOBIGONE.bat) and that model is still complete, it is kept.
-    Otherwise the bundled model is used. The summary warns when the model has a static graph (HCLG.fst only, e.g. the
-    full vosk-model-en-us-0.22): Vosk ignores the grammar with such a model.
+    Otherwise the bundled backup model is used. The summary warns when the model has a static graph (graph\HCLG.fst
+    only): Vosk ignores the grammar with such a model, which is not supported.
     The service is then started and the script waits until the server listens on its port.
 
     Appends a "VOSK ASR MODEL AND SERVICE" section to -SummaryPath (UTF-16, written earlier by
@@ -44,7 +49,8 @@ $ErrorActionPreference = 'Stop'
 $AppDir = [IO.Path]::GetFullPath($AppDir.TrimEnd('.').TrimEnd('\'))
 $voskDir = Join-Path $AppDir 'Vosk'
 $modelsDir = Join-Path $voskDir 'models'
-$modelName = 'vosk-model-small-en-us-0.15'
+$modelName = 'vosk-model-small-en-us-0.15'          # bundled backup model
+$productionModel = 'vosk-model-en-us-0.22-lgraph'   # production model (run-time grammar), zip beside the MSI
 $bundledModel = Join-Path $modelsDir $modelName
 $zipPath = Join-Path $voskDir "model_package\$modelName.zip"
 $nssm = Join-Path $AppDir 'nssm.exe'
@@ -213,6 +219,12 @@ try {
     # --- 1b. Model selected on the options page / VOSK_MODEL --------------------------------------------------
     $selectedReady = $null
     $sel = $SelectedModel.Trim()
+    # New server (setup found no VoskASR service): 'keep' / no choice means the production model
+    $newServer = -not ($PrevParamsFile -and (Test-Path -LiteralPath $PrevParamsFile) -and
+                       ((Get-Content -LiteralPath $PrevParamsFile -Raw) -match 'AppParameters'))
+    $defaultSel = $false
+    if ($newServer -and (-not $sel -or $sel -eq 'keep')) { $sel = $productionModel; $defaultSel = $true }
+    Write-Log "model choice: selected='$SelectedModel' new_server=$newServer -> '$sel'"
     if ($sel -and $sel -ne 'keep') {
         if ($sel -notmatch '^[A-Za-z0-9._-]+$') {
             S "  Selected model '$sel': not a valid model folder name - ignored."
@@ -228,7 +240,11 @@ try {
                 $candidates += (Join-Path $voskDir "model_package\$sel.zip")
                 $zipFound = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
                 Write-Log "selected model '$sel': zip candidates $($candidates -join '; ') -> '$zipFound'"
-                if (-not $zipFound) {
+                if (-not $zipFound -and $defaultSel) {
+                    S "  Production model ${sel}: its zip was not found next to the setup file (or in its VoskModels folder),"
+                    S "    so the bundled small backup model is used. To switch later: copy $sel.zip next to the MSI and run setup"
+                    S "    again, or run $AppDir\Set-VoskModel.ps1 -Model $sel -Zip <path to $sel.zip>."
+                } elseif (-not $zipFound) {
                     S "  Selected model ${sel}: NOT INSTALLED - $sel.zip was not found next to the setup file (or in its VoskModels folder)."
                     S "    Copy $sel.zip next to the MSI (or into VoskModels beside it) and run setup again, or extract it by hand"
                     S "    to $selDir and run $AppDir\Set-VoskModel.ps1 -Model $sel."
@@ -265,7 +281,8 @@ try {
     $useModel = $bundledModel
     if ($selectedReady) {
         $useModel = $selectedReady
-        S "  Service model: $useModel (selected during setup)."
+        if ($defaultSel) { S "  Service model: $useModel (production model, new server)." }
+        else { S "  Service model: $useModel (selected during setup)." }
     } elseif ($prevModel -and ([IO.Path]::GetFullPath($prevModel).TrimEnd('\') -ne $bundledModel)) {
         if (Test-ModelComplete $prevModel) {
             $useModel = [IO.Path]::GetFullPath($prevModel).TrimEnd('\')
@@ -274,12 +291,12 @@ try {
             S "  Service model: the previous model $prevModel is missing or incomplete - switched to the bundled $modelName."
         }
     } else {
-        S "  Service model: $modelName (bundled)."
+        S "  Service model: $modelName (bundled backup model)."
     }
     switch (Get-GraphKind $useModel) {
         'static' {
             S "  WARNING: $(Split-Path -Leaf $useModel) has a static graph (graph\HCLG.fst): Vosk IGNORES the voice-command grammar"
-            S "    with it, so any English word can be returned. Recommended instead: vosk-model-en-us-0.22-lgraph."
+            S "    with it, so any English word can be returned. Not supported: use $productionModel."
         }
         'dynamic' { S "  Grammar: honoured by this model (dynamic graph)." }
     }

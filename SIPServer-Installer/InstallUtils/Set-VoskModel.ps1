@@ -10,8 +10,9 @@
                            as <name>.previous)
     The service's port and other options (idle timeout, bind address) are kept. The service is restarted and the script
     waits until the server listens (the large models take one to five minutes to load).
-    Grammar: a model with graph\HCLr.fst + Gr.fst (small models, *-lgraph) honours the voice-command grammar; a model
-    with only graph\HCLG.fst (e.g. the full vosk-model-en-us-0.22) IGNORES it - the script asks before switching to one.
+    Supported models: vosk-model-en-us-0.22-lgraph (production) and vosk-model-small-en-us-0.15 (bundled backup). Both
+    have a run-time grammar (graph\HCLr.fst + Gr.fst). A model with only graph\HCLG.fst IGNORES the voice-command grammar
+    and is not supported - the script asks before switching to one.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File C:\inetpub\SIPServer\Set-VoskModel.ps1 -List
