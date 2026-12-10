@@ -67,6 +67,10 @@
 			<!-- a recogniser left over from the previous attempt must not be reused (new audio-save path per attempt) -->
 			<action application="detect_speech" data="stop"/>
 			<action application="set" data="disable_break=true"/>
+			<!-- 2026-12-10: the same "ready" cue as 5602 (beep + asr_ready.wav) after "please repeat", so the user hears
+			     when the retry listen starts -->
+			<action application="playback" data="tone_stream://%(150,0,1000)"/>
+			<action application="playback" data="C:/inetpub/SIPServer/sounds/custom/asr_ready.wav"/>
 			<action application="log" data="INFO [ASR 5604] retry listening beltpack=${beltpack_name} attempt=${asr_attempt}"/>
 			<action application="play_and_detect_speech" data="C:/inetpub/SIPServer/sounds/custom/asr_silence_48k.wav detect:vosk default"/>
 			<action application="set" data="disable_break=false"/>

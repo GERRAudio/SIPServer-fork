@@ -93,7 +93,11 @@ typedef enum {
 	TFLAG_ANSWER = (1 << 7),
 	TFLAG_HUP = (1 << 8),
 	TFLAG_MASTER = (1 << 9),
-	TFLAG_AUTO_ANSWER = (1 << 10)
+	TFLAG_AUTO_ANSWER = (1 << 10),
+	/* 2026-12-10: set after the call's first pass through channel_on_routing. A transfer (uuid_transfer, e.g. the
+	   ASR retry to 5604) routes the call again: the stream is already attached and running then, so the 1 s settle
+	   below is skipped for it. The first routing of every call is unchanged. */
+	TFLAG_ROUTED = (1 << 11)
 } TFLAGS;
 
 typedef struct {
@@ -445,7 +449,13 @@ static switch_status_t channel_on_routing(switch_core_session_t *session)
 				switch_mutex_unlock(tech_pvt->audio_endpoint->mutex);
 			}
 
-			switch_yield(1000000);
+			if (!switch_test_flag(tech_pvt, TFLAG_ROUTED)) {
+				switch_yield(1000000);   /* first routing only: lets the new stream settle */
+			} else {
+				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
+								  "%s re-routed (transfer): 1 s settle skipped\n", switch_channel_get_name(channel));
+			}
+			switch_set_flag_locked(tech_pvt, TFLAG_ROUTED);
 		} else {
 			// switch_channel_mark_ring_ready(channel);
 		}

@@ -28,7 +28,8 @@
     <!-- Forced-final timeout while the phrase is clearly unfinished: it ends with a tens word ("thirty"), a digit right after
          a lead word ("conference two"), or a lead word itself. Stops "conference thirty ... six" being cut at "thirty". -->
     <param name="endpoint-incomplete-ms" value="1800"/>
-    <param name="endpoint-incomplete-words" value="conference channel connect join switch go to with in set volume mic mike ear current"/>
+    <!-- 2026-12-10: airlock / air / lock / pre added ("airlock ... two" was cut at "airlock" after a 700 ms pause); microphone, headset(s), headphone(s), earpiece, reset, turn, what, call, get, no added ("microphone ... volume up" was cut at "microphone"); conferences and the tens words added ("thirty ... six" ended at "thirty" and joined 30) -->
+    <param name="endpoint-incomplete-words" value="conference channel connect join switch go to with in set volume mic mike microphone headset headsets headphone headphones earpiece reset turn what call get no ear current airlock air lock pre conferences twenty thirty forty fifty sixty seventy eighty ninety"/>
     <!-- (mod_vosk 2026-12-09b) A partial made only of these words is not speech yet, so it does not start the forced-final
          timer: the large lgraph model returns "the" on line noise, which ended the listen ~2.6 s after "Ready".
          Built-in default when this line is missing: the a an uh um ah er hm -->
