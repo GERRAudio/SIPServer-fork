@@ -38,7 +38,7 @@
 #ifdef ATOMIC_COUNTS
 #include <glib.h>
 #define G_ATOMIC_LOCK_FREE
-inline void g_atomic_int_dec(int *i) { g_atomic_int_add(i, -1); }
+inline void g_atomic_int_dec(volatile int *i) { g_atomic_int_add(i, -1); }
 #define accounting_incr(c) g_atomic_int_inc(&c)
 #define accounting_decr(c) g_atomic_int_dec(&c)
 #else
@@ -320,7 +320,7 @@ G_WRAP_FREE(g_free, chars, gpointer)
 G_WRAP_INC(samples, cnt_samples, GstSample *, p)
 G_WRAP_DEC(bufs, dec_bufs, GstBuffer *, p)
 G_WRAP_DECNN(bufs, dec_bufs, GstBuffer *, p)
-G_WRAP_DECNN(objs, dec_objs, GstElement *, p)
+G_WRAP_DECNN(objs, dec_objs, gpointer, p)
 G_WRAP_DECNN(caps, dec_caps, GstCaps *, p)
 // G_WRAP_DECNN(chars, dec_chars, gchar *, c)
 
@@ -348,7 +348,7 @@ G_WRAP_INC(errs, cnt_errs, GError *, p)
 G_WRAP_FREE(g_error_free, errs, GError *)
 
 // --- Object wrappers ---
-G_WRAP_FREE(gst_object_unref, objs, GstObject *)
+G_WRAP_FREE(gst_object_unref, objs, gpointer)
 
 G_WRAP_DEC(objs, dec_objs, GstObject *, p)
 G_WRAP_DEC(caps, dec_caps, GstCaps *, p)

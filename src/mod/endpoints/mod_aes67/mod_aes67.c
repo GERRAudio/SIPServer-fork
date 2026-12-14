@@ -234,6 +234,9 @@ struct private_object {
 	/* Needed codecs for the core to read/write in the proper format */
 	switch_codec_t read_codec;
 	switch_codec_t write_codec;
+
+	/* 2026-12-13 diagnostic: rate mismatches logged for this session (see log_read_rate_mismatch) */
+	int rate_mismatch_logged;
 };
 
 // added checks
@@ -763,7 +766,7 @@ static void add_pvt(private_t *tech_pvt, int master)
 						  tech_pvt->call_id);
 	}
 
-	for (tp = aes67_globals.call_list; tp; tp = tp->next) {
+	for (tp = (private_t *)aes67_globals.call_list; tp; tp = tp->next) {
 		if (tp == tech_pvt) { in_list = 1; }
 		if (master && switch_test_flag(tp, TFLAG_MASTER)) {
 			switch_clear_flag_locked(tp, TFLAG_MASTER);
@@ -773,13 +776,13 @@ static void add_pvt(private_t *tech_pvt, int master)
 
 	if (master) {
 		if (!in_list) {
-			tech_pvt->next = aes67_globals.call_list;
+			tech_pvt->next = (private_t *)aes67_globals.call_list;
 			aes67_globals.call_list = tech_pvt;
 		}
 		switch_set_flag_locked(tech_pvt, TFLAG_MASTER);
 
 	} else if (!in_list) {
-		for (tp = aes67_globals.call_list; tp && tp->next; tp = tp->next)
+		for (tp = (private_t *)aes67_globals.call_list; tp && tp->next; tp = tp->next)
 			;
 		if (tp) {
 			tp->next = tech_pvt;
@@ -797,7 +800,7 @@ static void remove_pvt(private_t *tech_pvt)
 	int was_master = 0;
 
 	switch_mutex_lock(aes67_globals.pvt_lock);
-	for (tp = aes67_globals.call_list; tp; tp = tp->next) {
+	for (tp = (private_t *)aes67_globals.call_list; tp; tp = tp->next) {
 
 		if (tp == tech_pvt) {
 			if (switch_test_flag(tp, TFLAG_MASTER)) {
@@ -816,7 +819,7 @@ static void remove_pvt(private_t *tech_pvt)
 	if (aes67_globals.call_list) {
 		if (was_master && !aes67_globals.no_auto_resume_call) {
 			switch_set_flag_locked(aes67_globals.call_list, TFLAG_MASTER);
-			create_hold_event(aes67_globals.call_list, 1);
+			create_hold_event((private_t *)aes67_globals.call_list, 1);
 		}
 	}
 
@@ -1096,6 +1099,35 @@ static void update_level(private_t *tech_pvt, switch_frame_t *frame, uint8_t rx)
 	}
 }
 
+/* 2026-12-13 diagnostic: ASR listens end early when the core activates a read resampler on the ASR_Act channel
+ * ("Activating read resampler" detaches the ASR media bug). The core resamples when a frame's codec rate differs from
+ * the session's read codec rate (switch_core_io.c), but every stream here is 48 kHz: log such frames, at most 5 per
+ * session, with the frame (which one, codec, rate, CNG) and the session's read codec (and whether it is still ours). */
+static void log_read_rate_mismatch(switch_core_session_t *session, private_t *tech_pvt, switch_frame_t *frame)
+{
+	switch_codec_implementation_t impl = {0};
+	switch_codec_t *session_codec;
+
+	if (!frame->codec || !frame->codec->implementation) return;
+	if (switch_core_session_get_read_impl(session, &impl) != SWITCH_STATUS_SUCCESS) return;
+	if (frame->codec->implementation->actual_samples_per_second == impl.actual_samples_per_second) return;
+	if (tech_pvt->rate_mismatch_logged >= 5) return;
+	tech_pvt->rate_mismatch_logged++;
+	session_codec = switch_core_session_get_read_codec(session);
+	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
+					  "aes67 read rate mismatch #%d on %s: frame %s, codec %s@%u, frame.rate %u, %u samples, %u bytes%s; "
+					  "session read codec %s@%u%s\n",
+					  tech_pvt->rate_mismatch_logged, switch_channel_get_name(switch_core_session_get_channel(session)),
+					  frame == &aes67_globals.cng_frame ? "global cng_frame"
+					  : frame == &tech_pvt->read_frame  ? "endpoint read_frame"
+					  : frame == &tech_pvt->hold_frame  ? "hold_frame"
+					  : frame == &aes67_globals.read_frame ? "global read_frame" : "other",
+					  frame->codec->implementation->iananame, frame->codec->implementation->actual_samples_per_second,
+					  frame->rate, frame->samples, frame->datalen, switch_test_flag(frame, SFF_CNG) ? ", CNG" : "",
+					  impl.iananame ? impl.iananame : "?", impl.actual_samples_per_second,
+					  session_codec == &tech_pvt->read_codec ? " (the channel's own)" : " (NOT the channel's own: replaced)");
+}
+
 static switch_status_t channel_read_frame(switch_core_session_t *session, switch_frame_t **frame,
 										  switch_io_flag_t flags, int stream_id)
 {
@@ -1199,7 +1231,10 @@ static switch_status_t channel_read_frame(switch_core_session_t *session, switch
 	}
 
 normal_return:
-	if (*frame) { update_level(tech_pvt, *frame, 1); }
+	if (*frame) {
+		update_level(tech_pvt, *frame, 1);
+		log_read_rate_mismatch(session, tech_pvt, *frame);
+	}
 	return status;
 
 cng_nowait:
@@ -1645,9 +1680,9 @@ static void gst_logger(GstDebugCategory *category, GstDebugLevel level, const gc
 
 SWITCH_MODULE_LOAD_FUNCTION(mod_aes67_load)
 {
-
+#ifdef LICENSING_ENABLED
 	 switch_stream_handle_t stream = {0};
-
+#endif
 	*module_interface = switch_loadable_module_create_module_interface(pool, modname);
 #ifdef LICENSING_ENABLED
 	/* Check if this module is licensed */
@@ -1760,6 +1795,33 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_aes67_load)
 
 	if ((status = load_config()) != SWITCH_STATUS_SUCCESS) { return status; }
 
+	/* 2026-12-13: the CNG codec above is initialised before load_config() has read sample-rate (0 at that point, so
+	   L16 falls back to 22050 Hz). cng_frame is returned whenever an endpoint has no audio to give, and its 22050 Hz
+	   codec against the 48 kHz session made FreeSWITCH activate a read resampler, which detaches media bugs: the ASR
+	   listen then ended empty. Re-create it at the configured rate now, while no session exists. The new codec is
+	   swapped in only if it initialises; otherwise the old one is kept (the previous behaviour). */
+	if (cng_codec_alloc && aes67_globals.cng_frame.codec == cng_codec_alloc && aes67_globals.sample_rate > 0 &&
+		(!cng_codec_alloc->implementation ||
+		 cng_codec_alloc->implementation->actual_samples_per_second != (uint32_t)aes67_globals.sample_rate)) {
+		switch_codec_t *cng_new = NULL;
+		switch_zmalloc(cng_new, sizeof(switch_codec_t));
+		if (switch_core_codec_init(cng_new, "L16", NULL, NULL, aes67_globals.sample_rate, aes67_globals.codec_ms, 1,
+								   SWITCH_CODEC_FLAG_ENCODE | SWITCH_CODEC_FLAG_DECODE, NULL,
+								   NULL) == SWITCH_STATUS_SUCCESS) {
+			uint32_t old_rate = cng_codec_alloc->implementation ? cng_codec_alloc->implementation->actual_samples_per_second : 0;
+			aes67_globals.cng_frame.codec = cng_new;
+			if (switch_core_codec_ready(cng_codec_alloc)) switch_core_codec_destroy(cng_codec_alloc);
+			free(cng_codec_alloc);
+			cng_codec_alloc = cng_new;
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "CNG frame codec set to L16@%d (was %u)\n",
+							  aes67_globals.sample_rate, old_rate);
+		} else {
+			free(cng_new);
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+							  "Can't re-create the CNG frame codec at %d Hz: keeping the old one\n", aes67_globals.sample_rate);
+		}
+	}
+
 	// indev/outdev only exist when rx-/tx- settings are configured (they crashed the load when absent)
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Input : %s:%d, Output : %s:%d, Sample Rate: %d MS: %d\n",
 		aes67_globals.indev ? aes67_globals.indev->ip_addr : "(none)",
@@ -1813,7 +1875,7 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_aes67_load)
 	aes67_globals.last_stream_activity = switch_micro_time_now();
 
 
-	switch_scheduler_task_t *task = NULL;
+
 
 	// set up time to call mem check
 	if (switch_event_bind("mod_aes67", SWITCH_EVENT_HEARTBEAT, SWITCH_EVENT_SUBCLASS_ANY, heartbeat_callback, NULL) !=
@@ -2855,7 +2917,7 @@ SWITCH_MODULE_RUNTIME_FUNCTION(mod_aes67_runtime)
 
 SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_aes67_shutdown)
 {
-	if (aes67_globals.ptp_stats_cb_id != -1) gst_ptp_statistics_callback_remove(aes67_globals.ptp_stats_cb_id);
+	if (aes67_globals.ptp_stats_cb_id != -1) gst_ptp_statistics_callback_remove((gulong)aes67_globals.ptp_stats_cb_id);
 
 	// timer unbind
 	switch_event_unbind_callback(heartbeat_callback);
@@ -3364,7 +3426,7 @@ void error_callback(char *msg, g_stream_t *stream)
 
 	switch_mutex_lock(aes67_globals.pvt_lock);
 
-	for (tp = aes67_globals.call_list; tp; tp = tp->next) {
+	for (tp = (private_t *)aes67_globals.call_list; tp; tp = tp->next) {
 		if (!tp->audio_endpoint) continue;
 
 		//  pointer comparison without requiring the reader lock

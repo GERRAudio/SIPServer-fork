@@ -9,9 +9,21 @@
              optional per-call audio retention (asr_json_param_vosk_save_audio=<path.wav>), version logged at load.
  2026-12-09b: endpoint-ignore-words - filler-only partials ("the" from the lgraph model on line noise) no longer
               trigger the forced final that cut the listen short ~2.6 s after "Ready".
+ 2026-12-13: a pause inside a command no longer cuts it short. The Vosk server ends a phrase after ~1 s of silence
+             and its final skipped endpoint-incomplete-ms, so "conference thirty <pause> six" joined conference 30.
+             A server final that cannot end a command (vosk_phrase_incomplete) is now held for up to
+             endpoint-incomplete-ms and the next part is appended (text and word confidences).
+ 2026-12-13b/c: (1) a server final made only of endpoint-ignore-words ("the" from line noise during silence) ends the
+             listen as silence (empty result: "Please repeat") instead of as words ("I didn't get that"). [unk] is
+             not a filler: unintelligible speech is unchanged ("I didn't get that").
+             (2) a phrase that is already a whole level or leave command ("reset headset", "turn up mic", "lower
+             volume", "no conference", "leave conference") is complete although its last word is in
+             endpoint-incomplete-words, so it is no longer held endpoint-incomplete-ms. The shapes mirror
+             Communicator's AsrCommandParser (Up/Down/Reset [mic] headset/volume..., Leave conference...); checked
+             with Communicator's parser (tools\asr-parser-tests): no further word turns them into another command.
  */
 
-static char *version_date = "2026-12-09b";
+static char *version_date = "2026-12-13c";
 
 #define __PRETTY_FUNCTION__ __func__
 #include <switch.h>
@@ -76,6 +88,14 @@ typedef struct {
 	switch_size_t out_max_len;
 	char *last_partial;
 	switch_time_t last_partial_time;
+
+	/* A server final that cannot end a command ("conference thirty", "airlock", "join"), held while the rest may
+	 * follow: {"text": ..., "result": [word confidences]} of every part so far, and when the last part arrived */
+	cJSON *held;
+	switch_time_t held_time;
+	/* vosk->result is a final decided on (accepted, released or forced): check_results is called twice per result
+	 * (media bug, then speech thread) and must not treat it as a new server final the second time */
+	int result_ready;
 
 	/* 48 -> 16 kHz decimating filter state (history + phase carried across frames, see vosk_fir.h) */
 	vosk_fir_state_t fir;
@@ -352,6 +372,7 @@ static void vosk_handle_text(vosk_t *vosk, const char *text)
 
 	switch_safe_free(vosk->result);
 	vosk->result = switch_safe_strdup(text);
+	vosk->result_ready = 0;
 	if (is_partial) {
 		if (!vosk->last_partial || strcmp(vosk->last_partial, text) != 0) {
 			switch_safe_free(vosk->last_partial);
@@ -510,6 +531,9 @@ static switch_status_t vosk_asr_open(switch_asr_handle_t *ah, const char *codec,
 
 	vosk->last_partial = NULL;
 	vosk->last_partial_time = 0;
+	vosk->held = NULL;
+	vosk->held_time = 0;
+	vosk->result_ready = 0;
 
 	vosk->rx_buf = NULL;
 	vosk->rx_cap = 0;
@@ -792,6 +816,10 @@ static switch_status_t vosk_asr_close(switch_asr_handle_t *ah, switch_asr_flag_t
 	switch_safe_free(vosk->result);
 
 	switch_safe_free(vosk->last_partial);
+	if (vosk->held) {
+		cJSON_Delete(vosk->held);
+		vosk->held = NULL;
+	}
 
 	switch_safe_free(vosk->rx_buf);
 	vosk->rx_cap = 0;
@@ -1038,6 +1066,90 @@ static int vosk_phrase_only_fillers(const char *phrase)
 	return 1; /* empty, [unk] only, or fillers only */
 }
 
+/* 1 when the final is only endpoint-ignore-words (at least one, no [unk]): line noise, not speech.
+   [unk] is excluded on purpose: unintelligible speech must still end the listen. */
+static int vosk_final_only_fillers(const char *phrase)
+{
+	char buf[512], *tok, *save = NULL;
+	int words = 0;
+
+	if (zstr(phrase)) return 0;
+	switch_copy_string(buf, phrase, sizeof(buf));
+	for (tok = strtok_s(buf, " \t", &save); tok; tok = strtok_s(NULL, " \t", &save)) {
+		if (!strcmp(tok, "[unk]")) return 0;
+		words++;
+	}
+	return words > 0 && vosk_phrase_only_fillers(phrase);
+}
+
+/* Whole level / leave commands, mirroring Communicator's AsrCommandWords defaults and AsrCommandParser shapes:
+ *   level: VERB [MIC] (HEADSET|VOLUME)*   at least one word after the verb ("reset headset", "turn up mic volume")
+ *   leave: LEAVE (CONFERENCE)+            ("leave conference", "exit conferences"; "no" only as "no conference(s)")
+ * Fillers and [unk] are skipped, as the parser drops them. */
+static const char *VOSK_LEVEL_VERBS[] = {"up", "raise", "louder", "increase", "boost", "higher", "more", "down", "quieter",
+										 "softer", "decrease", "lower", "less", "reset", "default", NULL};
+static const char *VOSK_LEVEL_VERB_PREFIX[] = {"turn", "go", NULL}; /* "turn up", "go down" ... */
+static const char *VOSK_UPDOWN[] = {"up", "down", NULL};
+static const char *VOSK_MIC_WORDS[] = {"mic", "mike", "microphone", NULL};
+static const char *VOSK_HV_WORDS[] = {"headset", "headsets", "headphone", "headphones", "earpiece", "volume", NULL};
+static const char *VOSK_LEAVE_WORDS[] = {"leave", "exit", "disconnect", "remove", "clear", "cancel", NULL};
+static const char *VOSK_CONF_WORDS[] = {"conference", "conferences", "channel", NULL};
+
+static int vosk_word_is_filler(const char *w)
+{
+	char key[72];
+	int found;
+
+	if (!strcmp(w, "[unk]")) return 1;
+	if (strlen(w) > sizeof(key) - 3) return 0;
+	switch_snprintf(key, sizeof(key), " %s ", w);
+	switch_mutex_lock(MUTEX);
+	found = globals.endpoint_ignore_words && strstr(globals.endpoint_ignore_words, key) != NULL;
+	switch_mutex_unlock(MUTEX);
+	return found;
+}
+
+static int vosk_phrase_whole_command(const char *phrase)
+{
+	char buf[512], *tok, *save = NULL;
+	char *w[32];
+	int n = 0, i = 0, j;
+
+	if (zstr(phrase)) return 0;
+	switch_copy_string(buf, phrase, sizeof(buf));
+	for (tok = strtok_s(buf, " \t", &save); tok; tok = strtok_s(NULL, " \t", &save)) {
+		if (vosk_word_is_filler(tok)) continue;
+		if (n == (int)(sizeof(w) / sizeof(w[0]))) return 0;
+		w[n++] = tok;
+	}
+	if (n < 2) return 0;
+
+	/* level */
+	if (vosk_word_in(w[0], VOSK_LEVEL_VERB_PREFIX) && vosk_word_in(w[1], VOSK_UPDOWN)) i = 2;
+	else if (vosk_word_in(w[0], VOSK_LEVEL_VERBS)) i = 1;
+	if (i) {
+		if (i >= n) return 0;
+		if (vosk_word_in(w[i], VOSK_MIC_WORDS)) i++;
+		for (j = i; j < n; j++)
+			if (!vosk_word_in(w[j], VOSK_HV_WORDS)) return 0;
+		return 1;
+	}
+
+	/* leave */
+	if (!strcasecmp(w[0], "no")) {
+		if (strcasecmp(w[1], "conference") && strcasecmp(w[1], "conferences")) return 0;
+		i = 2;
+	} else if (vosk_word_in(w[0], VOSK_LEAVE_WORDS)) {
+		i = (!strcasecmp(w[1], "all") && (!strcasecmp(w[0], "leave") || !strcasecmp(w[0], "disconnect"))) ? 2 : 1;
+		if (i >= n) return 0;
+	} else {
+		return 0;
+	}
+	for (j = i; j < n; j++)
+		if (!vosk_word_in(w[j], VOSK_CONF_WORDS)) return 0;
+	return 1;
+}
+
 static int vosk_word_in_config(const char *w)
 {
 	char key[64];
@@ -1071,63 +1183,203 @@ static int vosk_phrase_incomplete(const char *phrase)
 	}
 	if (!*last) return 0;
 
+	/* a whole level / leave command is finished, whatever its last word (2026-12-13b) */
+	if (vosk_phrase_whole_command(phrase)) return 0;
+
 	if (vosk_word_in(last, VOSK_TENS)) return 1;
-	if (vosk_word_in(last, VOSK_UNITS) && *prev && vosk_word_in_config(prev)) return 1;
+	/* ("thirty six" is complete: the tens words are in endpoint-incomplete-words only for their own sake) */
+	if (vosk_word_in(last, VOSK_UNITS) && *prev && !vosk_word_in(prev, VOSK_TENS) && vosk_word_in_config(prev)) return 1;
 	if (vosk_word_in_config(last)) return 1;
 	return 0;
 }
 
+/* -------------------------------------------------------------------------
+ * Held unfinished phrase (2026-12-13)
+ * The Vosk server ends a phrase after ~1 s of silence. When that final cannot end a command ("conference thirty",
+ * "join", "airlock", "pre", "mic"), the listen goes on: the final is held and the next part is appended to it.
+ * ---------------------------------------------------------------------- */
+static const char *vosk_held_text(vosk_t *vosk)
+{
+	return vosk->held ? cJSON_GetObjectCstr(vosk->held, "text") : NULL;
+}
+
+/* "a b" (either part may be empty); free() the result */
+static char *vosk_join_phrase(const char *a, const char *b)
+{
+	if (zstr(a)) return strdup(zstr(b) ? "" : b);
+	if (zstr(b)) return strdup(a);
+	return switch_mprintf("%s %s", a, b);
+}
+
+/* {"text":"<phrase>"} without word confidences, as every forced final; free() the result */
+static char *vosk_text_json(const char *phrase)
+{
+	cJSON *o = cJSON_CreateObject();
+	char *out;
+
+	cJSON_AddItemToObject(o, "text", cJSON_CreateString(phrase ? phrase : ""));
+	out = cJSON_PrintUnformatted(o);
+	cJSON_Delete(o);
+	return out;
+}
+
+/* The held phrase becomes the result: the listen ends with it */
+static switch_status_t vosk_release_held_locked(vosk_t *vosk, const char *why)
+{
+	char *out = cJSON_PrintUnformatted(vosk->held);
+
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "mod_vosk: held phrase released (%s): '%s'\n", why,
+					  vosk_held_text(vosk) ? vosk_held_text(vosk) : "");
+	cJSON_Delete(vosk->held);
+	vosk->held = NULL;
+	vosk->held_time = 0;
+	if (!out) return SWITCH_STATUS_FALSE;
+	switch_safe_free(vosk->result);
+	vosk->result = out;
+	vosk->result_ready = 1;
+	return SWITCH_STATUS_SUCCESS;
+}
+
+/* Nothing (or only fillers) heard since the held part: keep waiting until endpoint-incomplete-ms has passed */
+static switch_status_t vosk_held_wait_locked(vosk_t *vosk)
+{
+	if (vosk->held && (switch_micro_time_now() - vosk->held_time) > (switch_time_t)globals.endpoint_incomplete_ms * 1000)
+		return vosk_release_held_locked(vosk, "no more speech");
+	return SWITCH_STATUS_FALSE;
+}
+
+/* A final from the Vosk server. SUCCESS: the listen ends with vosk->result. FALSE: keep listening. */
+static switch_status_t vosk_server_final_locked(vosk_t *vosk)
+{
+	cJSON *root = cJSON_Parse(vosk->result);
+	const char *text = root ? cJSON_GetObjectCstr(root, "text") : NULL;
+	int has_text = text && *text;
+
+	/* 2026-12-13b: only fillers ("the" from line noise) is not speech: the listen ends as silence, with an empty
+	   result, exactly as when the server returns an empty final (Communicator: "Please repeat"). It must end the
+	   listen: the server may send nothing more, and after the listen window the dialplan waits for a result.
+	   While a phrase is held, the filler is ignored and the hold keeps waiting for its rest (it has its own timer). */
+	if (has_text && vosk_final_only_fillers(text)) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "mod_vosk: filler-only final '%s' %s\n", text,
+						  vosk->held ? "ignored (phrase held)" : "treated as silence");
+		cJSON_Delete(root);
+		switch_safe_free(vosk->result);
+		switch_safe_free(vosk->last_partial);
+		vosk->last_partial_time = 0;
+		if (vosk->held) return vosk_held_wait_locked(vosk);
+		vosk->result = switch_safe_strdup("{\"text\":\"\"}");
+		vosk->result_ready = 1;
+		return SWITCH_STATUS_SUCCESS;
+	}
+
+	if (!vosk->held) {
+		/* As before: a complete, empty or unparsable final ends the listen */
+		if (!has_text || globals.endpoint_incomplete_ms <= 0 || !vosk_phrase_incomplete(text)) {
+			if (root) cJSON_Delete(root);
+			vosk->result_ready = 1;
+			return SWITCH_STATUS_SUCCESS;
+		}
+		vosk->held = root;
+		root = NULL;
+	} else if (has_text) {
+		/* Append the text, and the word confidences when both parts have them */
+		char *joined = vosk_join_phrase(vosk_held_text(vosk), text);
+		cJSON *words = cJSON_GetObjectItem(root, "result");
+		cJSON *held_words = cJSON_GetObjectItem(vosk->held, "result");
+
+		if (joined) {
+			cJSON_ReplaceItemInObject(vosk->held, "text", cJSON_CreateString(joined));
+			free(joined);
+		}
+		if (words && held_words) {
+			while (cJSON_GetArraySize(words) > 0) cJSON_AddItemToArray(held_words, cJSON_DetachItemFromArray(words, 0));
+		} else if (held_words) {
+			cJSON_DeleteItemFromObject(vosk->held, "result");
+		}
+	}
+	/* (an empty final while holding: still waiting for the rest) */
+	if (root) cJSON_Delete(root);
+
+	/* Consumed: the partials of the next part may follow */
+	switch_safe_free(vosk->result);
+	switch_safe_free(vosk->last_partial);
+	vosk->last_partial_time = 0;
+
+	if (!vosk_phrase_incomplete(vosk_held_text(vosk))) return vosk_release_held_locked(vosk, "completed");
+
+	vosk->held_time = switch_micro_time_now();
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
+					  "mod_vosk: server ended an unfinished phrase, waiting up to %dms for the rest: '%s'\n",
+					  globals.endpoint_incomplete_ms, vosk_held_text(vosk) ? vosk_held_text(vosk) : "");
+	return SWITCH_STATUS_FALSE;
+}
+
 static switch_status_t vosk_check_results_locked(vosk_t *vosk)
 {
-	if (!vosk->result) return SWITCH_STATUS_FALSE;
+	if (vosk->result && vosk->result_ready) return SWITCH_STATUS_SUCCESS;
+	if (!vosk->result) return vosk_held_wait_locked(vosk);
 	if (strstr(vosk->result, "\"text\":\"\"")) return SWITCH_STATUS_FALSE;
 
-	if (!strstr(vosk->result, "\"partial\"")) { return SWITCH_STATUS_SUCCESS; }
+	if (!strstr(vosk->result, "\"partial\"")) { return vosk_server_final_locked(vosk); }
 
-	if (strstr(vosk->result, "\"partial\":\"\"")) { return SWITCH_STATUS_FALSE; }
+	if (strstr(vosk->result, "\"partial\":\"\"")) { return vosk_held_wait_locked(vosk); }
 
 	if (vosk->last_partial_time > 0) {
 		switch_time_t now = switch_micro_time_now();
 		cJSON *root = cJSON_Parse(vosk->result);
 		const char *partial_phrase =
 			(root && cJSON_HasObjectItem(root, "partial")) ? cJSON_GetObjectCstr(root, "partial") : NULL;
+		char *phrase;
 
 		/* Nothing heard yet: no forced final. The server pretty-prints ("partial" : ""), so the empty-partial
 		 * test above never matched, and during silence an empty "final" was forced on every 20 ms partial
 		 * (4,488 "forced final: ''" log lines 23-30 Nov). */
 		if (!partial_phrase || !*partial_phrase) {
 			if (root) cJSON_Delete(root);
-			return SWITCH_STATUS_FALSE;
+			return vosk_held_wait_locked(vosk);
 		}
 
 		/* Only filler words so far ("the" from the lgraph model on line noise): not speech, no forced final. Real words
 		 * extend the partial; silence lets the listen window run out as before. */
 		if (vosk_phrase_only_fillers(partial_phrase)) {
 			if (root) cJSON_Delete(root);
+			return vosk_held_wait_locked(vosk);
+		}
+
+		/* The whole phrase so far: a held part + this partial */
+		phrase = vosk_join_phrase(vosk_held_text(vosk), partial_phrase);
+		if (!phrase) {
+			cJSON_Delete(root);
 			return SWITCH_STATUS_FALSE;
 		}
 
 		/* Short timeout for a complete phrase; longer while the phrase obviously continues
 		 * ("conference thirty" ... "six"), so a natural pause no longer cuts the number short.
 		 * A real final from the Vosk server (with word confidences) still wins whenever it comes first. */
-		int incomplete = partial_phrase && globals.endpoint_incomplete_ms > globals.endpoint_silence_ms &&
-						 vosk_phrase_incomplete(partial_phrase);
+		int incomplete = globals.endpoint_incomplete_ms > globals.endpoint_silence_ms && vosk_phrase_incomplete(phrase);
 		int wait_ms = incomplete ? globals.endpoint_incomplete_ms : globals.endpoint_silence_ms;
 
 		if ((now - vosk->last_partial_time) > (switch_time_t)wait_ms * 1000) {
+			char *forced_final = vosk_text_json(phrase);
+
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
 							  "mod_vosk: %dms endpoint (%s phrase) forced final: '%s'\n", wait_ms,
-							  incomplete ? "unfinished" : "complete", partial_phrase ? partial_phrase : "");
-			if (partial_phrase) {
-				char *forced_final = switch_mprintf("{\"text\":\"%s\"}", partial_phrase);
-				if (forced_final) {
-					switch_safe_free(vosk->result);
-					vosk->result = forced_final;
-					cJSON_Delete(root);
-					return SWITCH_STATUS_SUCCESS;
+							  incomplete ? "unfinished" : "complete", phrase);
+			if (forced_final) {
+				switch_safe_free(vosk->result);
+				vosk->result = forced_final;
+				vosk->result_ready = 1;
+				if (vosk->held) {
+					cJSON_Delete(vosk->held);
+					vosk->held = NULL;
+					vosk->held_time = 0;
 				}
+				free(phrase);
+				cJSON_Delete(root);
+				return SWITCH_STATUS_SUCCESS;
 			}
 		}
+		free(phrase);
 		if (root) cJSON_Delete(root);
 	}
 
@@ -1179,6 +1431,12 @@ static switch_status_t vosk_asr_get_results(switch_asr_handle_t *ah, char **xmls
 
 	switch_safe_free(vosk->result);
 	vosk->result = NULL;
+	vosk->result_ready = 0;
+	if (vosk->held) {
+		cJSON_Delete(vosk->held);
+		vosk->held = NULL;
+		vosk->held_time = 0;
+	}
 
 	switch_safe_free(vosk->last_partial);
 	vosk->last_partial = NULL;

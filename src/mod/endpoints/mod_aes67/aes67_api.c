@@ -1763,7 +1763,7 @@ void stop_pipeline(g_stream_t *stream)
 
 	GstState state, pending;
 	GstStateChangeReturn ret = gst_element_get_state(
-		GST_OBJECT(stream->pipeline), &state, &pending, 5 * GST_SECOND); /* or GST_CLOCK_TIME_NONE */
+		(GstElement *)GST_OBJECT(stream->pipeline), &state, &pending, 5 * GST_SECOND); /* or GST_CLOCK_TIME_NONE */
 
 	if (ret != GST_STATE_CHANGE_SUCCESS || state != GST_STATE_NULL) { 
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Unable to stop pipeline ..\n");
@@ -1824,7 +1824,7 @@ void stop_pipeline(g_stream_t *stream)
 	//  FINAL FREE
 	g_free(stream);
 	stream = NULL;
-exit:
+
 	periodic_mem_check(FALSE); // de allocate memory here if required
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Pipeline cleaned. Final elem_count=%d, objs=%d\n",
 					  elem_count_final, objs_final);
