@@ -33,9 +33,23 @@
     <!-- (mod_vosk 2026-12-09b) A partial made only of these words is not speech yet, so it does not start the forced-final
          timer: the large lgraph model returns "the" on line noise, which ended the listen ~2.6 s after "Ready".
          Built-in default when this line is missing: the a an uh um ah er hm -->
-    <param name="endpoint-ignore-words" value="the a an uh um ah er hm"/>
+    <!-- 2026-12-14 (mod_vosk 2026-12-14): also the politeness / hesitation words Communicator 3.1.43 adds to the grammar and
+         drops in its parser (please, okay, thanks, can you, i want to ...). They are skipped when judging whether a phrase is
+         finished, and a final made only of them no longer ends the listen (no-input-timeout-ms does). Keep in step with
+         Communicator's AsrCommandWords.Filler. -->
+    <param name="endpoint-ignore-words" value="the a an uh um ah er hm please now okay ok thanks thank you hey hi hello so just can could would will i want like i'd take me put on let's yes yeah sure well right"/>
+    <!-- (mod_vosk 2026-12-14) A units word right after one of these alias words is a whole number ("airlock two"): no 1.8 s
+         wait for more. "to"/"too" after a number or alias count as "two". Built-in default: airlock lock -->
+    <param name="endpoint-alias-words" value="airlock lock"/>
+    <!-- (mod_vosk 2026-12-14) A listen in which nothing but silence / fillers was heard ends this long after it started, as
+         silence ("Please repeat"). The listen window is 10 s (asr_silence_48k.wav); the Vosk server took ~5.5 s more to
+         send its final, so two silent listens used the 45 s request budget. 11000 = the window + 1 s. 0 = off. -->
+    <param name="no-input-timeout-ms" value="11000"/>
   </settings>
 
+  <!-- 2026-12-14: "mike" removed (and "set mike volume"): it sounds exactly like "mic", so Vosk split the score and returned
+       mike(0.50) for every "mic" (reset mike averaged exactly the 0.75 limit). With one spelling: mic(1.00). Communicator still
+       accepts "mike". "to" stays: removing it would turn "go to" into "go two". -->
   <!-- CDATA lets us use real double quotes, spaces, and newlines safely -->
   <grammar><![CDATA[
     "27", "28", "29", "30", "31", "32", "33", "34", "35", "36",
@@ -51,12 +65,12 @@
     "down", "eight", "eighty", "exit", "fifty", "five", "forty",
     "four", "go", "go to", "higher", "in", "increase", "join",
     "join in", "join with", "leave", "less", "louder", "lower",
-    "mic", "microphone", "mike", "more", "nine", "ninety", "no",
+    "mic", "microphone", "more", "nine", "ninety", "no",
     "no conference", "none", "one", "pre", "prevault", "pre-vault",
     "pre vault", "quieter", "raise", "remove", "seven", "seventy",
     "six", "sixty", "softer", "switch", "switch to", "thirty",
     "three", "to", "turn", "twenty", "two", "up", "vault", "volume",
-    "with", "set volume", "set ear volume", "set mike volume",
+    "with", "set volume", "set ear volume",
     "set mic volume", "current time", "what time is it", "time",
     "operator", "call operator", "call the operator",
     "get operator", "get the operator", "[unk]"

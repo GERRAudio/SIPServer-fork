@@ -148,6 +148,66 @@ CASES = [
       ["asr_not_understood_retry.wav", "asr_please_repeat.wav", "asr_too_many_tries.wav"], exhausted=True),
     c("X11", "silent x2, valid on the last listen in the budget", [None, None, "conference thirty six"], "join:36", 36,
       ["asr_please_repeat.wav", "asr_please_repeat.wav", join(36)]),
+    # 2026-12-14 (Communicator 3.1.43 / SIPServer 1.22): to/too/two homophones - Vosk writes "to" for two; the reply must
+    # not be rejected as low confidence (to scored 0.78 and pulled two-word phrases under 0.75)
+    c("H01", "two as 'to': conference forty two", ["conference forty two"], "join:42", 42, [join(42)]),
+    c("H02", "two as 'to': connect to thirty two", ["connect to thirty two"], "join:32", 32, [join(32)]),
+    c("H03", "two as 'to': go to sixty two", ["go to sixty two"], "join:62", 62, [join(62)]),
+    c("H04", "two as 'to': switch to conference seventy two", ["switch to conference seventy two"], "join:72", 72, [join(72)]),
+    c("H05", "two as 'to': join thirty two", ["join thirty two"], "join:32", 32, [join(32)]),
+    c("H06", "two as 'to': go to airlock two", ["go to airlock two"], "join:99", 99, [join(99)]),
+    c("H07", "two as 'to': connect to airlock two", ["connect to airlock two"], "join:99", 99, [join(99)]),
+    c("H08", "two as 'to': ninety two (number only)", ["ninety two"], "join:92", 92, [join(92)]),
+    c("H09", "four / for: conference forty four", ["conference forty four"], "join:44", 44, [join(44)]),
+    # airlock numbers other than the mapped 1 / 2 (decision 2026-12-14: the teen words are not in the grammar, so "twelve"
+    # may be heard as "twenty [unk]" or "ten" as "turn"): the first try must be refused - "Invalid conference" or "I didn't
+    # get that", both retried - and the retry must join the mapped airlock
+    c("A01", "airlock twelve (not mapped) -> refused, then airlock one", ["airlock twelve", "airlock one"], "join:98", 98, [join(98)]),
+    c("A02", "airlock nineteen (not mapped) -> refused, then airlock two", ["airlock nineteen", "airlock two"], "join:99", 99, [join(99)]),
+    c("A03", "airlock one hundred (not mapped) -> refused, then airlock one", ["airlock one hundred", "airlock one"], "join:98", 98, [join(98)]),
+    c("A04", "airlock ten (not mapped) -> refused, then airlock two", ["airlock ten", "airlock two"], "join:99", 99, [join(99)]),
+    # the new teen words must not steal the tens ("thirty" heard as "thirteen")
+    c("A05", "tens vs teens: conference thirty", ["conference thirty"], "join:30", 30, [join(30)]),
+    c("A06", "tens vs teens: conference forty", ["conference forty"], "join:40", 40, [join(40)]),
+    c("A07", "tens vs teens: go to sixty", ["go to sixty"], "join:60", 60, [join(60)]),
+    c("A08", "tens vs teens: conference seventy", ["conference seventy"], "join:70", 70, [join(70)]),
+    c("A09", "tens vs teens: eighty", ["eighty"], "join:80", 80, [join(80)]),
+    # mic / mike: one spelling in the grammar (mike scored 0.50)
+    c("M01", "reset mike", ["reset mike"], "level:MicReset", None, ["asr_mic_reset.wav"]),
+    c("M02", "mike up", ["mike up"], "level:MicUp", None, ["asr_mic_up.wav"]),
+    c("M03", "turn up mic", ["turn up mic"], "level:MicUp", None, ["asr_mic_up.wav"]),
+    c("M04", "microphone down", ["microphone down"], "level:MicDn", None, ["asr_mic_dn.wav"]),
+    c("T01", "time (level of the built announcement)", ["what time is it"], "time", None, []),
+    # 2026-12-14: filler words around a command (hostile, hurried users): the command must still be understood
+    c("F01", "please before", ["please join thirty six"], "join:36", 36, [join(36)]),
+    c("F02", "please after (time)", ["what is the time please"], "time", None, []),
+    c("F03", "okay ... please", ["okay conference forty two please"], "join:42", 42, [join(42)]),
+    c("F04", "can you ... airlock", ["can you put me on airlock two"], "join:99", 99, [join(99)]),
+    c("F05", "um before a number", ["um seventy five"], "join:75", 75, [join(75)],
+      known="'um' is not in the grammar (it stole words; decision 2026-12-14): may be refused and retried, never a wrong action"),
+    c("F06", "reset mic thanks", ["reset mic thanks"], "level:MicReset", None, ["asr_mic_reset.wav"]),
+    c("F07", "i want to go to", ["i want to go to fifty"], "join:50", 50, [join(50)],
+      known="'i'/'want' are not in the grammar (they stole 'one'/'higher'): may be refused and retried, never a wrong action"),
+    c("F08", "filler, 1 s pause, command", ["can you <1000> join sixty one"], "join:61", 61, [join(61)]),
+    c("F09", "hey ... volume up", ["hey volume up please"], "level:Up", None, ["asr_volume_up.wav"],
+      known="'hey' is not in the grammar (it stole 'eighty'; decision 2026-12-14): may be refused and retried"),
+    # a lone filler is refused ("Please repeat" or "I didn't get that": "thank" / "you" are not in the grammar) and retried
+    c("F10", "filler only, then valid", ["thank you", "conference thirty six"], "join:36", 36, [join(36)]),
+    c("F11", "thank you after leave", ["no conference thank you"], "leave", None, ["asr_disconnected.wav"]),
+    # 2026-12-14: pause limits. mod_vosk holds an unfinished phrase ("conference thirty", "airlock") up to
+    # endpoint-incomplete-ms (1800); with the +/-15 % human jitter, pauses up to 1500 ms must join the right conference.
+    # 2000 / 2500 ms are beyond the limit: reported (KNOWN), to show where the limit is and what happens after it.
+    *[c("Q%02d" % (i + 1), "pause %d ms inside 'conference thirty .. six'" % ms, ["conference thirty <%d> six" % ms],
+        "join:36", 36, [join(36)], known=None if ms <= 1500 else "beyond endpoint-incomplete-ms (1800): shows the limit")
+      for i, ms in enumerate((500, 1000, 1500, 1700, 2000, 2500))],
+    *[c("Q%02d" % (i + 7), "pause %d ms inside 'airlock .. two'" % ms, ["airlock <%d> two" % ms],
+        "join:99", 99, [join(99)], known=None if ms <= 1500 else "beyond endpoint-incomplete-ms (1800): shows the limit")
+      for i, ms in enumerate((500, 1000, 1500, 1700, 2000, 2500))],
+    c("Q13", "filler, 1000 ms pause, command", ["please <1000> join forty two"], "join:42", 42, [join(42)]),
+    c("Q14", "filler, 2500 ms pause, command", ["please <2500> join forty two"], "join:42", 42, [join(42)]),
+    c("Q15", "filler, 2500 ms pause, level command", ["can you <2500> reset headset"], "level:VolReset", None,
+      ["asr_volume_reset.wav"]),
+    c("Q16", "complete command, 1500 ms pause, please", ["join forty two <1500> please"], "join:42", 42, [join(42)]),
     c("S01", "ASR self-test (tone through the matrix, both channels)", [], kind="selftest"),
     c("S02", "second press while the request runs -> busy tone, request continues", ["conference forty two"],
       "join:42", 42, [join(42)], events=["btn_press_busy"], kind="busy"),
@@ -186,8 +246,11 @@ class EslWatcher(threading.Thread):
         super().__init__(daemon=True)
         self.lock = threading.Lock()
         self.uuids = set()          # channels of the stand-in's ASR request (variable_beltpack_name)
-        self.records = []           # (time, event, uuid, file)
+        self.records = []           # (time, event, uuid, file, playback status)
         self.error = None
+        self.rec_dir = None         # 2026-12-14: write-only recording of each ASR channel of the case (levels)
+        self.case_id = ""
+        self.recs = {}              # uuid -> (path, time the recording was started)
 
     def _conf(self):
         txt = open(ESL_CONF, encoding="utf-8", errors="replace").read()
@@ -249,20 +312,30 @@ class EslWatcher(threading.Thread):
         with self.lock:
             if ev.get("variable_beltpack_name", "").upper() == STANDIN:
                 self.uuids.add(uuid)
+                if self.rec_dir and uuid not in self.recs and name != "CHANNEL_HANGUP_COMPLETE":
+                    path = os.path.join(self.rec_dir, "%s_%s.wav" % (self.case_id, uuid[:8])).replace("\\", "/")
+                    self.recs[uuid] = (path, time.time())
+                    threading.Thread(target=self._record, args=(uuid, path), daemon=True).start()
             if uuid not in self.uuids:
                 return
             path = ev.get("Playback-File-Path", "")
             files = re.findall(r"([\w.-]+\.wav)", path.replace("\\", "/")) if path else []
             if name in ("PLAYBACK_START", "PLAYBACK_STOP"):
                 for fn in files or [path[:60]]:
-                    self.records.append((time.time(), name, uuid, fn))
+                    self.records.append((time.time(), name, uuid, fn, ev.get("Playback-Status", "")))
             elif name == "CHANNEL_HANGUP_COMPLETE":
-                self.records.append((time.time(), name, uuid, ""))
+                self.records.append((time.time(), name, uuid, "", ""))
+
+    def _record(self, uuid, path):
+        # what SIPServer sends to the matrix on this ASR channel (write direction only), at the channel rate
+        cli("uuid_setvar %s RECORD_WRITE_ONLY true" % uuid)
+        cli("uuid_record %s start %s" % (uuid, path))
 
     def reset(self):
         with self.lock:
             self.uuids.clear()
             self.records.clear()
+            self.recs = {}
 
     def snapshot(self):
         with self.lock:
@@ -408,9 +481,167 @@ def synthesize(utterances, folder, voice):
             raise RuntimeError("speech synthesis failed: " + (r.stderr.strip() or "missing " + ", ".join(missing)))
     return paths
 
+def add_babble(speech, folder, snr_db):
+    """2026-12-14 (--noise SNR): hostile-site test. Each utterance gets continuous background babble - three other
+    utterances of the run looped and mixed, snr_db below the speech's active level - for 0.3 s before the speech and
+    3 s after it, so the listen never ends on clean silence. Also a noise-only file (8 s) for the "silent" attempts.
+    Needs numpy. Returns ({ssml: noisy path}, noise-only path)."""
+    import numpy as np, wave
+    def rd(p):
+        w = wave.open(p)
+        return w.getframerate(), np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(float)
+    def wr(p, sr, x):
+        w = wave.open(p, "wb")
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+        w.writeframes(np.clip(x, -32768, 32767).astype("<i2").tobytes()); w.close()
+    def active_rms(x, sr):
+        fl = sr // 50
+        f = x[: len(x) // fl * fl].reshape(-1, fl)
+        p = (f ** 2).mean(1)
+        return float(np.sqrt(p[p > p.max() / 1000].mean())) if len(p) and p.max() > 0 else 1.0
+    paths = sorted(set(speech.values()))
+    srs, clips = zip(*[rd(p) for p in paths])
+    sr = srs[0]
+    bed = np.zeros(sr * 60)
+    rng = np.random.RandomState(14)
+    for k in range(3):                                   # three overlapping talkers
+        pos = rng.randint(0, sr)
+        while pos < len(bed):
+            c = clips[rng.randint(len(clips))]
+            n = min(len(c), len(bed) - pos)
+            bed[pos:pos + n] += c[:n]
+            pos += n + rng.randint(sr // 10, sr // 2)
+    bed /= active_rms(bed, sr)
+    ref = np.median([active_rms(c, sr) for c in clips])
+    out, off = {}, 0
+    for ssml, p in speech.items():
+        _, x = rd(p)
+        head, tail = int(0.3 * sr), int(3.0 * sr)
+        y = np.concatenate([np.zeros(head), x, np.zeros(tail)])
+        n = len(y)
+        if off + n > len(bed):
+            off = 0
+        y += bed[off:off + n] * active_rms(x, sr) * 10 ** (-snr_db / 20.0)
+        off += n
+        q = p[:-4] + "_babble%d.wav" % snr_db
+        wr(q, sr, y)
+        out[ssml] = q
+    q = os.path.join(folder, "noise_only_babble%d.wav" % snr_db)
+    wr(q, sr, bed[: 8 * sr] * ref * 10 ** (-snr_db / 20.0))
+    return out, q
+
 def speak(path):
     cli("bgapi originate aes67/endpoints/%s &playback(%s)" % (PORT_NAME, path.replace("\\", "/")))
 
+
+# ── 2026-12-14: cutoffs, listen timing and levels of every reply ────────────────────────────────────────────────────
+REPLY_LEVEL_DB = -17.7       # median active speech level of the reply prompts; beeps are set to it (SIPServer 1.22 / Communicator 3.1.43)
+SPEECH_TOL_DB = 2.5
+TONE_TOL_DB = 1.5
+SILENT_LISTEN_MAX_S = 13.0   # 10 s window + no-input timeout 1 s + margin (was ~15.5 s)
+
+def _wav(path):
+    import array, wave
+    w = wave.open(path)
+    a = array.array("h", w.readframes(w.getnframes()))
+    if w.getnchannels() > 1:
+        a = a[::w.getnchannels()]
+    return w.getframerate(), a
+
+def _frames(a, sr):
+    import math
+    fl = sr // 50
+    for i in range(0, len(a) - fl, fl):
+        f = a[i:i + fl]
+        yield f, math.sqrt(sum(x * x for x in f) / fl)
+
+def _peak(f):
+    """(frequency bin, share of the energy in it +/- 1 bin) by Goertzel over 300-1500 Hz in 50 Hz steps."""
+    import math
+    n = len(f)
+    tot = sum(x * x for x in f) * n / 2.0 or 1.0
+    best, kb, pw = 0.0, -9, []
+    for k in range(6, 31):
+        w = 2 * math.pi * k / n
+        c, s1, s2 = 2 * math.cos(w), 0.0, 0.0
+        for x in f:
+            s1, s2 = x + c * s1 - s2, s1
+        pw.append(s1 * s1 + s2 * s2 - c * s1 * s2)
+    i = max(range(len(pw)), key=lambda j: pw[j])
+    return i, sum(pw[max(0, i - 1): i + 2]) / tot
+
+def _tonal_flags(frames):
+    """A beep, not speech: > 85 % of the energy at one frequency, held (+/- 1 bin) into the next or previous frame. Vowels
+    are peaky too but move from frame to frame (a purity-only test took up to half of the Callie digit frames for beeps)."""
+    pk = [_peak(f) for f in frames]
+    return [p > 0.85 and any(0 <= j < len(pk) and pk[j][1] > 0.85 and abs(pk[j][0] - k) <= 1 for j in (i - 1, i + 1))
+            for i, (k, p) in enumerate(pk)]
+
+def reply_windows(records):
+    """[(start, stop, files, status, uuid)] for every reply played by the Communicator (not the dialplan's own files).
+    FreeSWITCH reports each file of a multi-file playback ("tone!asr_conf_36.wav") as its own PLAYBACK_START/STOP, so
+    files that follow each other within 0.35 s are joined into one reply; status is "done" only if every part finished."""
+    files = []
+    for t, ev, uuid, fn, *rest in records:
+        st = rest[0] if rest else ""
+        if not fn.endswith(".wav") or fn in DIALPLAN_FILES or fn == "asr_ready.wav":
+            continue
+        if ev == "PLAYBACK_START":
+            files.append([t, None, fn, "", uuid])
+        elif ev == "PLAYBACK_STOP":
+            for f in files:
+                if f[1] is None and f[2] == fn and f[4] == uuid:
+                    f[1], f[3] = t, st
+                    break
+    out = []
+    for f in sorted((f for f in files if f[1] is not None), key=lambda f: f[0]):
+        if out and out[-1][4] == f[4] and f[0] - out[-1][1] < 0.35:
+            o = out[-1]
+            out[-1] = (o[0], f[1], o[2] + [f[2]], o[3] if o[3] not in ("", "done") else (f[3] or o[3]), o[4])
+        else:
+            out.append((f[0], f[1], [f[2]], f[3], f[4]))
+    return out
+
+def listen_times(records):
+    """Seconds from the end of each "Ready" to the next reply prompt or hang-up (one per listen)."""
+    out = []
+    readies = [r[0] for r in records if r[1] == "PLAYBACK_STOP" and r[3] == "asr_ready.wav"]
+    for t in readies:
+        nxt = [r[0] for r in records if r[0] > t and ((r[1] == "PLAYBACK_START" and r[3].endswith(".wav")
+               and r[3] not in DIALPLAN_FILES and r[3] != "asr_ready.wav") or r[1] == "CHANNEL_HANGUP_COMPLETE")]
+        out.append(round(min(nxt) - t, 2) if nxt else None)
+    return out
+
+def reply_levels(esl, records):
+    """Level of the beeps and the speech in each reply, from the write-only recording of its ASR channel."""
+    import math
+    out = []
+    for start, stop, files, status, uuid in reply_windows(records):
+        rec = esl.recs.get(uuid)
+        if not rec or not os.path.exists(rec[0]):
+            out.append({"files": files, "error": "no recording"})
+            continue
+        try:
+            sr, a = _wav(rec[0])
+        except Exception as e:
+            out.append({"files": files, "error": "recording unreadable: %s" % e})
+            continue
+        # where the recording really started: uuid_record starts a moment after it is asked for, so the hang-up time minus
+        # the recording's length is used (the time it was asked for put the window late and missed the 150 ms tone)
+        hang = [r[0] for r in records if r[1] == "CHANNEL_HANGUP_COMPLETE" and r[2] == uuid]
+        t0 = (hang[0] - len(a) / float(sr)) if hang else rec[1]
+        i0, i1 = max(0, int((start - t0 - 0.15) * sr)), int((stop - t0 + 0.15) * sr)
+        tone, speech = [], []
+        loud = [(f, r) for f, r in _frames(a[i0:i1], sr) if r >= 32768 * 10 ** (-45 / 20.0)]
+        for (f, r), t in zip(loud, _tonal_flags([f for f, _ in loud])):
+            (tone if t else speech).append(r)
+        db = lambda v: round(20 * math.log10(math.sqrt(sum(x * x for x in v) / len(v)) / 32768), 1) if v else None
+        if speech:
+            top = max(speech)
+            speech = [x for x in speech if x > top / 31.6]
+        out.append({"files": files, "status": status, "tone_db": db(tone), "speech_db": db(speech), "all_db": db(tone + speech),
+                    "tone_frames": len(tone), "seconds": round(stop - start, 2)})
+    return out
 
 # ── one case ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 def parse_kind(e):
@@ -450,7 +681,7 @@ def run_voice_case(case, esl, speech, state, plan):
 
     # safety: target conference must have no real member; Phone_16's present conference must still be empty
     rows = conference_rows()
-    if state.get("conf_row") and real_members(rows, state["conf_row"], state.get("p16")):
+    if state.get("conf_row") and real_members(rows, state["conf_row"], state.get("p16")) and not state.get("allow_occupied"):
         raise SystemExit("STOP: %s is in '%s' and a real member has joined it - remove Phone_16 from that conference "
                          "in the dashboard, then run again with --only." % (PORT_NAME, state["conf_row"]))
     target = find_row(rows, case["conf"])
@@ -458,12 +689,14 @@ def run_voice_case(case, esl, speech, state, plan):
         if target is None:
             res.update(status="SKIP", note="conference %s not in the matrix" % case["conf"])
             return res
-        if real_members(rows, target, state.get("p16")) and not (target == state.get("conf_row") and state.get("p16")):
+        if real_members(rows, target, state.get("p16")) and not (target == state.get("conf_row") and state.get("p16")) \
+                and not state.get("allow_occupied"):
             res.update(status="SKIP", note="'%s' has a real member - not joined" % target)
             return res
     before = cells_of(rows, target) if target else set()
 
     esl.reset()
+    esl.case_id = case["id"]
     offset = os.path.getsize(EVENTS_LOG)
     t0 = time.time()
     http("POST", "/api/asrtest/injectport?port=" + PORT_NAME)
@@ -473,7 +706,10 @@ def run_voice_case(case, esl, speech, state, plan):
         n = esl.ready_count()
         if n > spoken:
             spoken = n
-            if n <= len(plan) and plan[n - 1] is not None:
+            if n <= len(plan) and plan[n - 1] is None and state.get("noise_only"):
+                time.sleep(0.4)
+                speak(state["noise_only"])          # a "silent" attempt on a noisy site: background only
+            elif n <= len(plan) and plan[n - 1] is not None:
                 u = plan[n - 1]
                 time.sleep(max(0.0, u["reaction_s"] - u["lead_ms"] / 1000.0))   # the file's lead-in is the rest
                 speak(speech[utterance_ssml(u)])
@@ -519,6 +755,38 @@ def run_voice_case(case, esl, speech, state, plan):
         http("POST", "/api/asrtest/alertpress?port=%s&action=clear" % PORT_NAME)   # as the operator's "cleared"
         time.sleep(1.0)
         check(not http("GET", "/api/asrtest/activealerts"), "alert cleared afterwards")
+    # 2026-12-14: no reply cut off (FreeSWITCH Playback-Status "done", not "break"), silent listens end on time, and
+    # the beeps and speech of every reply at the reply level
+    recs = esl.snapshot()
+    for start, stop, files, status, _u in reply_windows(recs):
+        if status:
+            check(status == "done", "reply %s played to the end (status %s)" % ("!".join(files), status))
+    res["listen_s"] = listen_times(recs)
+    for k, att in enumerate(case["attempts"]):
+        if att is None and k < len(res["listen_s"]) and res["listen_s"][k] is not None:
+            check(res["listen_s"][k] <= SILENT_LISTEN_MAX_S, "silent listen %d ended in %.1f s (<= %.0f s)" % (k + 1, res["listen_s"][k], SILENT_LISTEN_MAX_S))
+    if esl.rec_dir:
+        time.sleep(0.5)
+        res["levels"] = reply_levels(esl, recs)
+        for lv in res["levels"]:
+            name = "!".join(lv["files"])
+            if lv.get("error"):
+                check(False, "level of %s: %s" % (name, lv["error"]))
+                continue
+            # 2026-12-14: information only. A write-only channel recording holds only the frames SIPServer wrote, so it can be
+            # seconds shorter than the call and a time window cannot be placed reliably (it caught the "Ready" beep, or missed
+            # the reply). Levels are proven by tools\asr-levels\prompt_levels.py (every prompt file and every minute of the
+            # time), cutoffs by Playback-Status below, the lead-in tone by the playback order below.
+            res["checks"].append("info level %s: tone %s dBFS, speech %s dBFS (recording, not judged)" % (name, lv["tone_db"], lv["speech_db"]))
+            # every spoken part has the shared lead-in tone right before it (3.1.42 had a tone baked into each part)
+            fl = lv["files"]
+            for k, f in enumerate(fl):
+                if f in ("asr_volume_up.wav", "asr_volume_dn.wav", "asr_prompt_tone.wav"):
+                    continue
+                check(k > 0 and fl[k - 1] == "asr_prompt_tone.wav", "lead-in tone before %s (reply %s)" % (f, name))
+
+    # 2026-12-14: SIPServer's failsafe ring (00_asr.xml, %(200,200,400,450)) = Communicator did not end the call in time
+    check(not any("400,450" in r[3] for r in recs if r[1] == "PLAYBACK_START"), "no failsafe ring (Communicator ended the call in time)")
     for bad in ("asr_system_fault", "originate_failed", "threadpool_slow", "act_clear_failed", "hold_clear_failed"):
         check(not any(e.get("evt") == bad for e in events), "no %s" % bad)
 
@@ -595,6 +863,11 @@ def main():
                     help="human: varied reaction, rate and hesitations (default); fixed: the earlier cadence")
     ap.add_argument("--seed", type=int, default=1213, help="seed for the human timing (default 1213; same seed = same run)")
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--no-record", action="store_true", help="no write-only recording of the ASR channel (no level checks)")
+    ap.add_argument("--noise", type=int, default=None, metavar="SNR",
+                    help="hostile site: continuous background babble SNR dB below the speech (e.g. 15 or 8; needs numpy)")
+    ap.add_argument("--allow-occupied", action="store_true",
+                    help="join conferences that have other members (devtest systems only - the test speech is heard there)")
     a = ap.parse_args()
 
     if a.list:
@@ -625,6 +898,10 @@ def main():
     utterances = [u for i in order for u in plans[i] if u]
     log("timing %s (seed %d); synthesizing %d utterances (%s voice)" % (a.timing, a.seed, len(utterances), a.voice))
     speech = synthesize(utterances, os.path.join(a.out, "speech"), a.voice)
+    noise_only = None
+    if a.noise is not None:
+        speech, noise_only = add_babble(speech, os.path.join(a.out, "speech"), a.noise)
+        log("hostile mode: background babble %d dB below the speech, also during silent attempts" % a.noise)
 
     esl = EslWatcher()
     esl.ready = False
@@ -637,9 +914,13 @@ def main():
         print("FreeSWITCH event socket not available:", esl.error)
         return 2
 
+    if not a.no_record:
+        esl.rec_dir = os.path.join(run_dir, "rec")
+        os.makedirs(esl.rec_dir, exist_ok=True)
     xp0 = crosspoints()
     port_ref = next(iter(xp0))                    # first entry = the port asked for (Phone_16)
-    state = {"port_ref": port_ref, "port_rest": list(xp0[port_ref]), "conf_row": None, "p16": None}
+    state = {"port_ref": port_ref, "port_rest": list(xp0[port_ref]), "conf_row": None, "p16": None,
+             "allow_occupied": a.allow_occupied, "noise_only": noise_only}
     log("%s = %s, resting routes %s" % (PORT_NAME, port_ref, state["port_rest"]))
     if stand_in_leftovers(xp0, state):
         print("Not started: a route to %s is already on an ASR port: %s" % (PORT_NAME, xp0))

@@ -7,6 +7,8 @@
     removed, setup copied conf\dialplan\00_asr.xml and conf\autoload_configs\vosk.conf.xml to -Backup.
       00_asr.xml     is an MSI file, so the upgrade has just replaced it with this version's default.
                      -OverwriteAsrDialplan "1": keep the default.  Otherwise: the site's previous file is put back.
+      default.xml    (main dialplan) is an MSI file too: the site's previous file is always put back, so an upgrade
+                     never loses the site's dialplan (2026-12-14; before, every upgrade replaced it).
       vosk.conf.xml  is not an MSI file (copied from conf_defaults only when missing).
                      -OverwriteVosk "1": replaced with this version's default.  Otherwise: left as it is.
     Every file replaced is first saved to -HistoryRoot\<date>. Then it reports (no changes) the server addresses in
@@ -107,6 +109,32 @@ try {
             S "  00_asr.xml (ASR dialplan): new installation - default installed."
         }
     } catch { S "  00_asr.xml: ERROR $($_.Exception.Message)"; Write-Log "ERROR 00_asr.xml: $($_.Exception.Message)" }
+
+    # --- default.xml (main dialplan) - 2026-12-14 -------------------------------------------------------------
+    # An MSI file like 00_asr.xml, so the upgrade has just replaced it with this version's copy. The site's file is put
+    # back whenever one was saved; this version's copy is kept in the history folder for reference.
+    $defRel = 'dialplan\default.xml'
+    $defLive = Join-Path $conf $defRel
+    $defSaved = Join-Path $Backup 'default.xml'
+    try {
+        if (Test-Path -LiteralPath $defSaved) {
+            $same = (Test-Path -LiteralPath $defLive) -and
+                    ((Get-FileHash -LiteralPath $defSaved).Hash -eq (Get-FileHash -LiteralPath $defLive).Hash)
+            if ($same) {
+                S "  default.xml (main dialplan): unchanged."
+            } else {
+                if (Test-Path -LiteralPath $defLive) { Save-ToHistory $defLive 'dialplan\default.xml.this-version' }
+                Copy-Item -LiteralPath $defSaved -Destination $defLive -Force
+                S "  default.xml (main dialplan): kept (the site's previous file was restored; this version's copy is in the history folder)."
+                Write-Log "default.xml: site file restored"
+            }
+        } elseif ($Upgrading) {
+            S "  default.xml (main dialplan): WARNING - the previous file could not be saved; this version's copy is installed."
+            S "    If the site had changes, restore it from the dated $([IO.Path]::GetDirectoryName($AppDir))\SIPServer_<date> backup."
+        } else {
+            S "  default.xml (main dialplan): new installation - default installed."
+        }
+    } catch { S "  default.xml: ERROR $($_.Exception.Message)"; Write-Log "ERROR default.xml: $($_.Exception.Message)" }
 
     # --- vosk.conf.xml (ASR engine connection) -------------------------------------------------------------
     $voskRel = 'autoload_configs\vosk.conf.xml'

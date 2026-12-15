@@ -21,9 +21,23 @@
              endpoint-incomplete-words, so it is no longer held endpoint-incomplete-ms. The shapes mirror
              Communicator's AsrCommandParser (Up/Down/Reset [mic] headset/volume..., Leave conference...); checked
              with Communicator's parser (tools\asr-parser-tests): no further word turns them into another command.
+ 2026-12-15: a decided result (incl. the empty no-input / filler-only "silence") is no longer overwritten by the next
+             server message before get_results collects it (the listen ran on to the 60 s hang-up).
+ 2026-12-14: fillers (endpoint-ignore-words, now also please / okay / thanks / can you / i want to ...) are skipped when
+             judging whether a phrase is finished ("conference thirty um ... six" waits for the six); the "to" of
+             "i want to" / "like to" / "take me to" is part of the filler. A filler-only final no longer ends the listen
+             when no-input-timeout-ms is on: the command may still follow.
+ 2026-12-14: "two" ends a phrase where it is a whole number: "to"/"too" (heard for two) count as "two" unless they follow
+             go / switch / connect ("go to" may go on), and a units word straight after an alias word
+             (endpoint-alias-words, default "airlock lock") is complete. "airlock two" and "conference forty to" were
+             held endpoint-incomplete-ms (1.8 s) before the reply.
+             no-input-timeout-ms: when nothing but silence / endpoint-ignore-words has been heard that long after the
+             listen started, the listen ends as silence (empty result, "Please repeat"). After the 10 s listen window
+             the Vosk server took ~5.5 s more to send its final, so each silent listen cost ~15.5 s and two silent
+             listens used the 45 s MaxRequestMs budget (suite case X11). [unk] counts as speech. 0 = off.
  */
 
-static char *version_date = "2026-12-13c";
+static char *version_date = "2026-12-15";
 
 #define __PRETTY_FUNCTION__ __func__
 #include <switch.h>
@@ -69,6 +83,10 @@ static struct {
 	/* Partials made only of these words do not count as speech for the forced-final endpoint: the large lgraph model
 	 * returns "the" on line noise / silence, which ended the listen ~2.6 s after "Ready" (found 9 Dec) */
 	char *endpoint_ignore_words; /* " w1 w2 ... " (padded with spaces, lower case) */
+	/* 2026-12-14: alias words ("airlock 1".."airlock 100"): a units word right after one is a whole alias number */
+	char *endpoint_alias_words; /* " w1 w2 ... " (padded with spaces, lower case) */
+	/* 2026-12-14: end a listen in which no speech was heard this long after it started (0 = off) */
+	int no_input_timeout_ms;
 	int speech_complete_timeout;
 	char *recognition_words;
 	float min_confidence;
@@ -96,6 +114,11 @@ typedef struct {
 	/* vosk->result is a final decided on (accepted, released or forced): check_results is called twice per result
 	 * (media bug, then speech thread) and must not treat it as a new server final the second time */
 	int result_ready;
+
+	/* 2026-12-14 no-input timeout: when the current listen started, and whether any speech (a word that is not an
+	 * endpoint-ignore-word; [unk] counts) has been heard in it */
+	switch_time_t listen_start;
+	int speech_seen;
 
 	/* 48 -> 16 kHz decimating filter state (history + phase carried across frames, see vosk_fir.h) */
 	vosk_fir_state_t fir;
@@ -369,6 +392,14 @@ static void vosk_handle_text(vosk_t *vosk, const char *text)
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "mod_vosk: keeping unread final, partial ignored\n");
 		return;
 	}
+	/* 2026-12-15: a result already decided (result_ready: accepted, released, forced, filler-only or no-input silence) is
+	   kept until get_results collects it, also when it is empty. The empty "silence" result of no-input-timeout-ms was
+	   replaced by the next partial and the listen went on until the dialplan's 60 s hang-up (live suite run 5, X07). */
+	if (vosk->result_ready && vosk->result) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "mod_vosk: keeping decided result, new %s ignored\n",
+						  is_partial ? "partial" : "final");
+		return;
+	}
 
 	switch_safe_free(vosk->result);
 	vosk->result = switch_safe_strdup(text);
@@ -534,6 +565,8 @@ static switch_status_t vosk_asr_open(switch_asr_handle_t *ah, const char *codec,
 	vosk->held = NULL;
 	vosk->held_time = 0;
 	vosk->result_ready = 0;
+	vosk->listen_start = switch_micro_time_now();
+	vosk->speech_seen = 0;
 
 	vosk->rx_buf = NULL;
 	vosk->rx_cap = 0;
@@ -1042,28 +1075,40 @@ static int vosk_word_in(const char *w, const char *const *list)
 	return 0;
 }
 
-/* 1 when every word of the phrase is in endpoint-ignore-words (or [unk]): nothing real has been said yet */
-static int vosk_phrase_only_fillers(const char *phrase)
+/* 2026-12-14: the words of a phrase that carry meaning: [unk], endpoint-ignore-words (fillers such as "the", "please",
+   "okay", "can you") and the "to" of a filler phrase ("i want to", "like to", "take me to") are left out. At most max
+   words of up to 63 characters; returns how many. */
+static int vosk_real_words(const char *phrase, char out[][64], int max)
 {
-	char buf[512], key[72], *tok, *save = NULL;
+	char buf[512], key[72], prev[64] = "", *tok, *save = NULL;
+	int n = 0, filler;
 
-	if (zstr(phrase)) return 1;
+	if (zstr(phrase)) return 0;
 	switch_copy_string(buf, phrase, sizeof(buf));
 	switch_mutex_lock(MUTEX);
 	for (tok = strtok_s(buf, " \t", &save); tok; tok = strtok_s(NULL, " \t", &save)) {
-		if (!strcmp(tok, "[unk]")) continue;
-		if (strlen(tok) > sizeof(key) - 3 || !globals.endpoint_ignore_words) {
-			switch_mutex_unlock(MUTEX);
-			return 0;
+		filler = !strcmp(tok, "[unk]");
+		if (!filler && strlen(tok) <= sizeof(key) - 3 && globals.endpoint_ignore_words) {
+			switch_snprintf(key, sizeof(key), " %s ", tok);
+			filler = strstr(globals.endpoint_ignore_words, key) != NULL;
 		}
-		switch_snprintf(key, sizeof(key), " %s ", tok);
-		if (!strstr(globals.endpoint_ignore_words, key)) {
-			switch_mutex_unlock(MUTEX);
-			return 0;
-		}
+		if (!filler && (!strcasecmp(tok, "to") || !strcasecmp(tok, "too")) &&
+			(!strcasecmp(prev, "want") || !strcasecmp(prev, "like") || !strcasecmp(prev, "me")))
+			filler = 1;
+		switch_copy_string(prev, tok, sizeof(prev));
+		if (filler) continue;
+		if (n < max) switch_copy_string(out[n], tok, 64);
+		n++;
 	}
 	switch_mutex_unlock(MUTEX);
-	return 1; /* empty, [unk] only, or fillers only */
+	return n;
+}
+
+/* 1 when every word of the phrase is a filler (or [unk]): nothing real has been said yet */
+static int vosk_phrase_only_fillers(const char *phrase)
+{
+	char w[1][64];
+	return vosk_real_words(phrase, w, 1) == 0; /* empty, [unk] only, or fillers only */
 }
 
 /* 1 when the final is only endpoint-ignore-words (at least one, no [unk]): line noise, not speech.
@@ -1095,33 +1140,15 @@ static const char *VOSK_HV_WORDS[] = {"headset", "headsets", "headphone", "headp
 static const char *VOSK_LEAVE_WORDS[] = {"leave", "exit", "disconnect", "remove", "clear", "cancel", NULL};
 static const char *VOSK_CONF_WORDS[] = {"conference", "conferences", "channel", NULL};
 
-static int vosk_word_is_filler(const char *w)
-{
-	char key[72];
-	int found;
-
-	if (!strcmp(w, "[unk]")) return 1;
-	if (strlen(w) > sizeof(key) - 3) return 0;
-	switch_snprintf(key, sizeof(key), " %s ", w);
-	switch_mutex_lock(MUTEX);
-	found = globals.endpoint_ignore_words && strstr(globals.endpoint_ignore_words, key) != NULL;
-	switch_mutex_unlock(MUTEX);
-	return found;
-}
-
 static int vosk_phrase_whole_command(const char *phrase)
 {
-	char buf[512], *tok, *save = NULL;
+	char words[32][64];
 	char *w[32];
-	int n = 0, i = 0, j;
+	int n, i = 0, j;
 
-	if (zstr(phrase)) return 0;
-	switch_copy_string(buf, phrase, sizeof(buf));
-	for (tok = strtok_s(buf, " \t", &save); tok; tok = strtok_s(NULL, " \t", &save)) {
-		if (vosk_word_is_filler(tok)) continue;
-		if (n == (int)(sizeof(w) / sizeof(w[0]))) return 0;
-		w[n++] = tok;
-	}
+	n = vosk_real_words(phrase, words, 32);
+	if (n > 32) return 0;
+	for (j = 0; j < n; j++) w[j] = words[j];
 	if (n < 2) return 0;
 
 	/* level */
@@ -1164,6 +1191,19 @@ static int vosk_word_in_config(const char *w)
 	return found;
 }
 
+static int vosk_word_is_alias(const char *w)
+{
+	char key[64];
+	int found;
+
+	if (!*w || strlen(w) > sizeof(key) - 3) return 0;
+	switch_snprintf(key, sizeof(key), " %s ", w);
+	switch_mutex_lock(MUTEX);
+	found = globals.endpoint_alias_words && strstr(globals.endpoint_alias_words, key) != NULL;
+	switch_mutex_unlock(MUTEX);
+	return found;
+}
+
 /* 1 when the phrase cannot be finished yet, so a short pause must not end it:
  *   - it ends with a tens word ("conference thirty" -> "six" may follow; conferences are 26-99),
  *   - it ends with a units word straight after a lead word ("conference two" -> "seven" may follow;
@@ -1171,20 +1211,28 @@ static int vosk_word_in_config(const char *w)
  *   - it ends with a lead/command word ("conference", "join", "set volume" ...: endpoint-incomplete-words). */
 static int vosk_phrase_incomplete(const char *phrase)
 {
-	char buf[512], *tok, *save = NULL;
+	char words[32][64];
 	char last[64] = "", prev[64] = "";
+	int n;
 
 	if (zstr(phrase)) return 0;
-	switch_copy_string(buf, phrase, sizeof(buf));
-	for (tok = strtok_s(buf, " \t", &save); tok; tok = strtok_s(NULL, " \t", &save)) {
-		if (!strcmp(tok, "[unk]")) continue;
-		switch_copy_string(prev, last, sizeof(prev));
-		switch_copy_string(last, tok, sizeof(last));
-	}
+	/* 2026-12-14: fillers are skipped ("conference thirty um" is still waiting for the units word) */
+	n = vosk_real_words(phrase, words, 32);
+	if (n > 32) n = 32;
+	if (n >= 1) switch_copy_string(last, words[n - 1], sizeof(last));
+	if (n >= 2) switch_copy_string(prev, words[n - 2], sizeof(prev));
 	if (!*last) return 0;
 
 	/* a whole level / leave command is finished, whatever its last word (2026-12-13b) */
 	if (vosk_phrase_whole_command(phrase)) return 0;
+
+	/* 2026-12-14: "to" / "too" are "two" (Communicator's parser reads them so) unless they follow go / switch / connect,
+	   where "go to" may still go on */
+	if ((!strcasecmp(last, "to") || !strcasecmp(last, "too")) && *prev && strcasecmp(prev, "go") && strcasecmp(prev, "switch") &&
+		strcasecmp(prev, "connect"))
+		switch_copy_string(last, "two", sizeof(last));
+	/* 2026-12-14: a units word right after an alias word is a whole alias number ("airlock two") */
+	if (vosk_word_in(last, VOSK_UNITS) && *prev && vosk_word_is_alias(prev)) return 0;
 
 	if (vosk_word_in(last, VOSK_TENS)) return 1;
 	/* ("thirty six" is complete: the tens words are in endpoint-incomplete-words only for their own sake) */
@@ -1260,13 +1308,18 @@ static switch_status_t vosk_server_final_locked(vosk_t *vosk)
 	   listen: the server may send nothing more, and after the listen window the dialplan waits for a result.
 	   While a phrase is held, the filler is ignored and the hold keeps waiting for its rest (it has its own timer). */
 	if (has_text && vosk_final_only_fillers(text)) {
+		/* 2026-12-14: with the no-input timeout on, a filler-only final ("okay", "can you", "the" from line noise) is
+		   dropped and the listen goes on: the command may still follow ("can you ... join thirty six"); if nothing
+		   real is said, no-input-timeout-ms ends the listen as silence. */
+		int keep = !vosk->held && globals.no_input_timeout_ms > 0 && !vosk->speech_seen;
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "mod_vosk: filler-only final '%s' %s\n", text,
-						  vosk->held ? "ignored (phrase held)" : "treated as silence");
+						  vosk->held ? "ignored (phrase held)" : keep ? "ignored (listening on)" : "treated as silence");
 		cJSON_Delete(root);
 		switch_safe_free(vosk->result);
 		switch_safe_free(vosk->last_partial);
 		vosk->last_partial_time = 0;
 		if (vosk->held) return vosk_held_wait_locked(vosk);
+		if (keep) return SWITCH_STATUS_FALSE;
 		vosk->result = switch_safe_strdup("{\"text\":\"\"}");
 		vosk->result_ready = 1;
 		return SWITCH_STATUS_SUCCESS;
@@ -1314,9 +1367,44 @@ static switch_status_t vosk_server_final_locked(vosk_t *vosk)
 	return SWITCH_STATUS_FALSE;
 }
 
+/* 2026-12-14: 1 when the text holds speech: at least one word that is not an endpoint-ignore-word ([unk] counts) */
+static int vosk_text_is_speech(const char *text)
+{
+	if (zstr(text)) return 0;
+	if (strstr(text, "[unk]")) return 1;
+	return !vosk_phrase_only_fillers(text);
+}
+
+/* 2026-12-14: note speech in the current result (partial or final); end a listen with no speech after no-input-timeout-ms.
+   SUCCESS = the listen ends now with an empty result (silence) */
+static switch_status_t vosk_no_input_locked(vosk_t *vosk)
+{
+	if (vosk->result && !vosk->speech_seen) {
+		cJSON *root = cJSON_Parse(vosk->result);
+		const char *t = NULL;
+		if (root) t = cJSON_HasObjectItem(root, "partial") ? cJSON_GetObjectCstr(root, "partial") : cJSON_GetObjectCstr(root, "text");
+		if (vosk_text_is_speech(t)) vosk->speech_seen = 1;
+		if (root) cJSON_Delete(root);
+	}
+	if (vosk->held) vosk->speech_seen = 1;
+	if (vosk->speech_seen || globals.no_input_timeout_ms <= 0 || !vosk->listen_start) return SWITCH_STATUS_FALSE;
+	if ((switch_micro_time_now() - vosk->listen_start) <= (switch_time_t)globals.no_input_timeout_ms * 1000) return SWITCH_STATUS_FALSE;
+
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "mod_vosk: no speech in %dms (no-input-timeout-ms): listen ends as silence\n",
+					  globals.no_input_timeout_ms);
+	switch_safe_free(vosk->result);
+	switch_safe_free(vosk->last_partial);
+	vosk->last_partial_time = 0;
+	vosk->result = switch_safe_strdup("{\"text\":\"\"}");
+	vosk->result_ready = 1;
+	vosk->listen_start = 0;   /* once per listen */
+	return SWITCH_STATUS_SUCCESS;
+}
+
 static switch_status_t vosk_check_results_locked(vosk_t *vosk)
 {
 	if (vosk->result && vosk->result_ready) return SWITCH_STATUS_SUCCESS;
+	if (vosk_no_input_locked(vosk) == SWITCH_STATUS_SUCCESS) return SWITCH_STATUS_SUCCESS;
 	if (!vosk->result) return vosk_held_wait_locked(vosk);
 	if (strstr(vosk->result, "\"text\":\"\"")) return SWITCH_STATUS_FALSE;
 
@@ -1441,6 +1529,9 @@ static switch_status_t vosk_asr_get_results(switch_asr_handle_t *ah, char **xmls
 	switch_safe_free(vosk->last_partial);
 	vosk->last_partial = NULL;
 	vosk->last_partial_time = 0;
+	/* a result was handed over: a further utterance on this handle starts its own no-input timer */
+	vosk->listen_start = switch_micro_time_now();
+	vosk->speech_seen = 0;
 
 	switch_mutex_unlock(vosk->mutex);
 	return ret;
@@ -1464,6 +1555,7 @@ static switch_status_t load_config(void)
 	switch_xml_t cfg, xml = NULL, param, settings;
 	switch_status_t status = SWITCH_STATUS_SUCCESS;
 
+	globals.no_input_timeout_ms = -1; /* missing from vosk.conf = the built-in default (below) */
 	if (!(xml = switch_xml_open_cfg(cf, &cfg, NULL))) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "mod_vosk: vosk.conf not found, using defaults\n");
 		status = SWITCH_STATUS_FALSE;
@@ -1493,6 +1585,14 @@ static switch_status_t load_config(void)
 				set_global_str(&globals.endpoint_ignore_words, padded);
 				switch_safe_free(padded);
 			}
+			if (!strcasecmp(var, "no-input-timeout-ms")) globals.no_input_timeout_ms = atoi(val);
+			if (!strcasecmp(var, "endpoint-alias-words")) {
+				char *padded = switch_mprintf(" %s ", val);
+				char *c;
+				for (c = padded; c && *c; c++) *c = (*c == ',') ? ' ' : (char)tolower((unsigned char)*c);
+				set_global_str(&globals.endpoint_alias_words, padded);
+				switch_safe_free(padded);
+			}
 			if (!strcasecmp(var, "speech-complete-timeout")) globals.speech_complete_timeout = atoi(val);
 			if (!strcasecmp(var, "min-confidence")) globals.min_confidence = (float)atof(val);
 			if (!strcasecmp(var, "vad-mode")) globals.vad_mode = atoi(val);
@@ -1513,12 +1613,15 @@ done:
 	}
 	if (!globals.endpoint_ignore_words) {
 		/* fillers the large models return on noise; none is a command on its own */
-		set_global_str(&globals.endpoint_ignore_words, " the a an uh um ah er hm ");
+		set_global_str(&globals.endpoint_ignore_words, " the a an uh um ah er hm please now okay ok thanks thank you hey hi hello so just can could would will i want like i'd take me put on let's yes yeah sure well right ");
 	}
+	if (!globals.endpoint_alias_words) { set_global_str(&globals.endpoint_alias_words, " airlock lock "); }
+	/* no-input-timeout-ms: missing = 11000 (the 10 s listen window + 1 s); an explicit 0 turns it off */
+	if (globals.no_input_timeout_ms < 0) globals.no_input_timeout_ms = 11000;
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
-					  "mod_vosk: endpoint %dms, %dms while unfinished (lead words:%s), not speech on their own:%s\n",
+					  "mod_vosk: endpoint %dms, %dms while unfinished (lead words:%s), not speech on their own:%s, alias words:%s, no-input timeout %dms\n",
 					  globals.endpoint_silence_ms, globals.endpoint_incomplete_ms, globals.endpoint_incomplete_words,
-					  globals.endpoint_ignore_words);
+					  globals.endpoint_ignore_words, globals.endpoint_alias_words, globals.no_input_timeout_ms);
 	if (!globals.recognition_words) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 						  "mod_vosk: 'grammar' missing from XML. Using hardcoded production defaults.\n");
@@ -1614,6 +1717,7 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_vosk_shutdown)
 	switch_safe_free(globals.recognition_words);
 	switch_safe_free(globals.endpoint_incomplete_words);
 	switch_safe_free(globals.endpoint_ignore_words);
+	switch_safe_free(globals.endpoint_alias_words);
 	switch_mutex_unlock(MUTEX);
 
 	return SWITCH_STATUS_UNLOAD;

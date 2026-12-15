@@ -70,15 +70,17 @@
 		</extension>
 		
 		<!-- Endless loop of audio to reassure beltpack users after they hit "Call" -->
-		<extension name="Tone_Stream_For_Beltpacks">
+		<!-- <extension name="Tone_Stream_For_Beltpacks">
 			<condition field="destination_number" expression="^99998$">
 				<action application="answer"/>
 				<action application="set" data="api_hangup_hook=managed CommunicatorConnector LostToneStreamForBeltpacks - $1"/>
 				<action application="loop_playback" data="theoperatorhasbeencalledbeep.wav"/>
 			</condition>
 		</extension>
+		-->
 		
 		<!-- Icecast Broadcast method to send PortAudio input to multiple conferences - deprecated -->
+		<!--
 		<extension name="Broadcast_Announce">
 			<condition field="destination_number" expression="^99991$">
 				<action application="answer"/>
@@ -86,6 +88,6 @@
 				<action application="record" data="shout://source:pass@127.0.0.1:8000/stream.ogg"/>
 			</condition>
 		</extension>
-		
+		-->
 	</context>
 </include>

@@ -175,7 +175,8 @@
 		     OVERWRITE_ASRDIALPLAN 1 = keep this version's 00_asr.xml (MSI file, replaced by every upgrade);
 		                           empty = the site's previous 00_asr.xml is put back.
 		     OVERWRITE_VOSKCONF    1 = replace vosk.conf.xml with conf_defaults; empty = keep it.
-		     Before the old version is removed, the two files are copied to [TempFolder]SIPS_ConfigBackup.
+		     default.xml (main dialplan, also an MSI file): the site's previous file is always put back (2026-12-14).
+		     Before the old version is removed, the three files are copied to [TempFolder]SIPS_ConfigBackup.
 		     ============================================================ -->
 		<Property Id="OVERWRITE_ASRDIALPLAN" Secure="yes" />
 		<Property Id="OVERWRITE_VOSKCONF" Secure="yes" />
@@ -194,7 +195,7 @@
 		<SetProperty Id="INSTALL_VOSK" Value="1" After="AppSearch" Sequence="both" Condition="VOSK_EXISTING AND NOT INSTALL_VOSK" />
 
 		<SetProperty Id="WixQuietExecCmdLine"
-					 Value='"[System64Folder]cmd.exe" /c (if exist "[TempFolder]SIPS_ConfigBackup" rmdir /s /q "[TempFolder]SIPS_ConfigBackup") &amp; mkdir "[TempFolder]SIPS_ConfigBackup" &amp; (if exist "[MyAppFolder]conf\dialplan\00_asr.xml" copy /y "[MyAppFolder]conf\dialplan\00_asr.xml" "[TempFolder]SIPS_ConfigBackup\") &amp; (if exist "[MyAppFolder]conf\autoload_configs\vosk.conf.xml" copy /y "[MyAppFolder]conf\autoload_configs\vosk.conf.xml" "[TempFolder]SIPS_ConfigBackup\") &amp; (if exist "[AppRoot]SIPServerConfigBackup\InstallSummary.txt" del /q "[AppRoot]SIPServerConfigBackup\InstallSummary.txt") &amp; (if exist "[TempFolder]SIPS_VoskPrev.txt" del /q "[TempFolder]SIPS_VoskPrev.txt") &amp; (reg query "HKLM\SYSTEM\CurrentControlSet\Services\VoskASR\Parameters" /v AppParameters 1>"[TempFolder]SIPS_VoskPrev.txt" 2>NUL) &amp; exit /b 0'
+					 Value='"[System64Folder]cmd.exe" /c (if exist "[TempFolder]SIPS_ConfigBackup" rmdir /s /q "[TempFolder]SIPS_ConfigBackup") &amp; mkdir "[TempFolder]SIPS_ConfigBackup" &amp; (if exist "[MyAppFolder]conf\dialplan\00_asr.xml" copy /y "[MyAppFolder]conf\dialplan\00_asr.xml" "[TempFolder]SIPS_ConfigBackup\") &amp; (if exist "[MyAppFolder]conf\autoload_configs\vosk.conf.xml" copy /y "[MyAppFolder]conf\autoload_configs\vosk.conf.xml" "[TempFolder]SIPS_ConfigBackup\") &amp; (if exist "[MyAppFolder]conf\dialplan\default.xml" copy /y "[MyAppFolder]conf\dialplan\default.xml" "[TempFolder]SIPS_ConfigBackup\") &amp; (if exist "[AppRoot]SIPServerConfigBackup\InstallSummary.txt" del /q "[AppRoot]SIPServerConfigBackup\InstallSummary.txt") &amp; (if exist "[TempFolder]SIPS_VoskPrev.txt" del /q "[TempFolder]SIPS_VoskPrev.txt") &amp; (reg query "HKLM\SYSTEM\CurrentControlSet\Services\VoskASR\Parameters" /v AppParameters 1>"[TempFolder]SIPS_VoskPrev.txt" 2>NUL) &amp; exit /b 0'
 					 Before="BackupSIPServerConfig"
 					 Sequence="execute" />
 		<CustomAction Id="BackupSIPServerConfig" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec" Execute="immediate" Return="ignore" />
