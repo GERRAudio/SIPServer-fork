@@ -11,6 +11,10 @@
                      never loses the site's dialplan (2026-12-14; before, every upgrade replaced it).
       vosk.conf.xml  is not an MSI file (copied from conf_defaults only when missing).
                      -OverwriteVosk "1": replaced with this version's default.  Otherwise: left as it is.
+      aes67.conf.xml -CedarDns dns / direct: puts the CEDAR DNS 8D in or out of the receive path of the ASR and
+                     operator endpoints (aes67_asr_input / aes67_op_input); -DnsAddress: the DNS 8D's transmit flow
+                     (dns8d_rx_address). "keep" / empty: unchanged. Needs the DNS block (2026-12-18) in the file;
+                     an older site file is left alone and the summary says so.
     Every file replaced is first saved to -HistoryRoot\<date>. Then it reports (no changes) the server addresses in
     conf\vars.xml (set from the IP page by SetIP.bat) and the event socket ACL, which must be edited by hand.
     Writes -SummaryPath (UTF-16; shown to the operator at the end of an interactive install). Never fails the setup.
@@ -25,7 +29,9 @@ param(
     [string]$Upgrading = '',
     [string]$HistoryRoot = 'C:\inetpub\SIPServerConfigBackup',
     [string]$SummaryPath = 'C:\inetpub\SIPServerConfigBackup\InstallSummary.txt',
-    [string]$Version = ''
+    [string]$Version = '',
+    [string]$CedarDns = 'keep',
+    [string]$DnsAddress = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -54,7 +60,7 @@ function Save-ToHistory([string]$source, [string]$rel) {
 }
 
 try {
-    Write-Log "Start (version $Version): app='$AppDir' overwrite00asr=$overwriteAsr overwriteVosk=$overwriteVoskFlag tcp='$TcpAdr' udp='$UdpAdr' upgrading='$Upgrading'"
+    Write-Log "Start (version $Version): app='$AppDir' overwrite00asr=$overwriteAsr overwriteVosk=$overwriteVoskFlag cedarDns='$CedarDns' dnsAddress='$DnsAddress' tcp='$TcpAdr' udp='$UdpAdr' upgrading='$Upgrading'"
     S "SIPServer $Version - installation summary ($(Get-Date -Format 'yyyy-MM-dd HH:mm'))"
     S ""
     S "CONFIGURATION FILES ($conf)"
@@ -156,6 +162,151 @@ try {
             S "  vosk.conf.xml (ASR engine): MISSING - copy it from $voskDefault."
         }
     } catch { S "  vosk.conf.xml: ERROR $($_.Exception.Message)"; Write-Log "ERROR vosk.conf.xml: $($_.Exception.Message)" }
+    # --- CEDAR DNS 8D in or out of the AES67 receive path (aes67.conf.xml, 2026-12-18) ----------------------
+    $aesRel = 'autoload_configs\aes67.conf.xml'
+    $aesLive = Join-Path $conf $aesRel
+    $mode = $CedarDns.Trim().ToLower()
+    $addr = $DnsAddress.Trim()
+    try {
+        if (-not (Test-Path -LiteralPath $aesLive)) {
+            S "  aes67.conf.xml (AES67 streams): MISSING - copy it from $(Join-Path $defaults $aesRel)."
+        } else {
+            $raw = [IO.File]::ReadAllBytes($aesLive)
+            $hadBom = $raw.Length -ge 3 -and $raw[0] -eq 0xEF -and $raw[1] -eq 0xBB -and $raw[2] -eq 0xBF
+            $text = (New-Object Text.UTF8Encoding($false)).GetString($raw, $(if ($hadBom) { 3 } else { 0 }), $raw.Length - $(if ($hadBom) { 3 } else { 0 }))
+            $reAsr = 'data="aes67_asr_input=([^"]*)"'
+            $reOp = 'data="aes67_op_input=([^"]*)"'
+            $reAdr = 'data="dns8d_rx_address=([^"]*)"'
+            $aesSaved = $false
+            $justConverted = $false
+            $hasBlock = [regex]::IsMatch($text, $reAsr) -and [regex]::IsMatch($text, $reOp) -and [regex]::IsMatch($text, $reAdr)
+            $wantMode = $mode -eq 'dns' -or $mode -eq 'direct'
+            $validAdr = $addr -match '^(22[4-9]|23[0-9])\.\d{1,3}\.\d{1,3}\.\d{1,3}$'
+            if (-not $hasBlock -and $wantMode) {
+                # Older site file: convert it once so the DNS can be switched, keeping the site's own routing.
+                # Every ASR_Act_n / Operator_n instream becomes a variable; aes67_dns\asr_direct.xml / op_direct.xml get the
+                # site's current values, and asr_dns.xml / op_dns.xml start with the SAME values (still straight from the
+                # matrix) until the site maps its DNS channels. So the audio is unchanged until those files are edited.
+                $nl = if ($text -match "`r`n") { "`r`n" } else { "`n" }
+                $comments = @([regex]::Matches($text, '<!--.*?-->', 'Singleline'))
+                $inComment = { param($i) foreach ($c in $comments) { if ($i -ge $c.Index -and $i -lt $c.Index + $c.Length) { return $true } }; return $false }
+                $asrSets = New-Object System.Collections.Generic.List[string]
+                $opSets = New-Object System.Collections.Generic.List[string]
+                $eps = @([regex]::Matches($text, '<endpoint\s+name="((ASR_Act|Operator)_\d+)"\s*>(.*?)</endpoint>', 'Singleline,IgnoreCase'))
+                $converted = $text
+                for ($k = $eps.Count - 1; $k -ge 0; $k--) {
+                    $ep = $eps[$k]
+                    if (& $inComment $ep.Index) { continue }
+                    $im = [regex]::Match($ep.Groups[3].Value, '(<param\s+name="instream"\s+value=")([^"]+)(")')
+                    if (-not $im.Success -or $im.Groups[2].Value -match '\$\$\{') { continue }
+                    $var = 'aes67_' + $ep.Groups[1].Value.ToLower() + '_in'
+                    $line = "  <X-PRE-PROCESS cmd=""set"" data=""$var=$($im.Groups[2].Value)""/>"
+                    if ($ep.Groups[2].Value -ieq 'ASR_Act') { $asrSets.Insert(0, $line) } else { $opSets.Insert(0, $line) }
+                    $at = $ep.Groups[3].Index + $im.Groups[2].Index   # both relative to the endpoint body
+                    $converted = $converted.Substring(0, $at) + '$${' + $var + '}' + $converted.Substring($at + $im.Groups[2].Length)
+                }
+                $streamsEnd = [regex]::Match($converted, '</streams>')
+                $cfgStart = [regex]::Match($converted, '<configuration[^>]*>')
+                if ($asrSets.Count -eq 0 -or -not $streamsEnd.Success -or -not $cfgStart.Success) {
+                    S "  aes67.conf.xml: CEDAR DNS 8D setting NOT applied - no ASR_Act endpoints / <streams> found to convert."
+                    S "    The file is unchanged. Add the DNS block by hand: Installation Guide, CEDAR DNS 8D section."
+                } else {
+                    $dnsStream = "`t`t<!-- CEDAR DNS 8D output (receive only): index n = DNS channel n+1 -->$nl`t`t<stream name=""DNS8D-1-8"">$nl`t`t`t<param name=""rx-address"" value=""`$`${dns8d_rx_address}""/>$nl`t`t</stream>$nl`t"
+                    $converted = $converted.Substring(0, $streamsEnd.Index) + $dnsStream + $converted.Substring($streamsEnd.Index)
+                    $hdr = @(
+                        '',
+                        "`t<!-- ===================== CEDAR DNS 8D: in or out of the receive path =====================",
+                        "`t     aes67_asr_input  dns    = the ASR channels' audio comes back from the DNS 8D",
+                        "`t                      direct = straight from the matrix (DNS bypassed)",
+                        "`t     aes67_op_input   the same for the operator channels",
+                        "`t     dns8d_rx_address the DNS 8D's AES67 transmit flow (Dante Controller: DNS8D, Transmit, multicast flow)",
+                        "`t     Which DNS channel serves which endpoint: aes67_dns\asr_dns.xml and op_dns.xml.",
+                        "`t     Added by SIPServer setup $Version; the file before it is in SIPServerConfigBackup.",
+                        "`t     Keep pre-process lines out of comments: FreeSWITCH runs them even there. -->",
+                        "`t<X-PRE-PROCESS cmd=""set"" data=""dns8d_rx_address=239.69.232.35""/>",
+                        "`t<X-PRE-PROCESS cmd=""set"" data=""aes67_asr_input=direct""/>",
+                        "`t<X-PRE-PROCESS cmd=""set"" data=""aes67_op_input=direct""/>",
+                        "`t<X-PRE-PROCESS cmd=""include"" data=""aes67_dns/asr_`$`${aes67_asr_input}.xml""/>",
+                        "`t<X-PRE-PROCESS cmd=""include"" data=""aes67_dns/op_`$`${aes67_op_input}.xml""/>",
+                        "`t<!-- ======================================================================================= -->") -join $nl
+                    $at = $cfgStart.Index + $cfgStart.Length
+                    $converted = $converted.Substring(0, $at) + $nl + $hdr + $converted.Substring($at)
+                    $dnsDir = Join-Path $conf 'autoload_configs\aes67_dns'
+                    New-Item -ItemType Directory -Path $dnsDir -Force | Out-Null
+                    $files = @{
+                        'asr_direct.xml' = @('  <!-- aes67_asr_input=direct: ASR inputs straight from the matrix (this site''s routing before the DNS block was added) -->') + $asrSets
+                        'op_direct.xml'  = @('  <!-- aes67_op_input=direct: operator inputs straight from the matrix (this site''s routing before the DNS block was added) -->') + $opSets
+                        'asr_dns.xml'    = @('  <!-- aes67_asr_input=dns: ASR inputs via the CEDAR DNS 8D.',
+                                             '       NOT MAPPED YET: these are still the direct values, so "dns" changes nothing until you replace each',
+                                             '       value with DNS8D-1-8:<DNS channel - 1> for the DNS channel that receives this ASR channel in Dante Controller.',
+                                             '       Installation Guide, CEDAR DNS 8D section. -->') + $asrSets
+                        'op_dns.xml'     = @('  <!-- aes67_op_input=dns: operator inputs via the CEDAR DNS 8D.',
+                                             '       NOT MAPPED YET: still the direct values (see asr_dns.xml). -->') + $opSets
+                    }
+                    foreach ($f in $files.Keys) {
+                        $fp = Join-Path $dnsDir $f
+                        if (Test-Path -LiteralPath $fp) { Save-ToHistory $fp "autoload_configs\aes67_dns\$f" }
+                        [IO.File]::WriteAllText($fp, ((@('<include>') + $files[$f] + @('</include>', '')) -join "`r`n"), (New-Object Text.UTF8Encoding($false)))
+                    }
+                    Save-ToHistory $aesLive $aesRel
+                    $aesSaved = $true
+                    [IO.File]::WriteAllText($aesLive, $converted, (New-Object Text.UTF8Encoding($hadBom)))
+                    Write-Log "aes67.conf.xml: added the CEDAR DNS block ($($asrSets.Count) ASR, $($opSets.Count) operator endpoints)"
+                    S "  aes67.conf.xml: CEDAR DNS 8D switch ADDED - $($asrSets.Count) ASR and $($opSets.Count) operator endpoint inputs now come from"
+                    S "    autoload_configs\aes67_dns\*.xml, which hold this site's previous routing, so the audio is unchanged."
+                    S "    Previous file saved; to undo, copy it back from the history folder and restart SIPServer."
+                    $text = $converted
+                    $hasBlock = $true
+                    $justConverted = $true
+                }
+            }
+            if (-not $hasBlock) {
+                if ($addr) {
+                    S "  aes67.conf.xml: DNS 8D flow address not applied - this site's file has no CEDAR DNS 8D block."
+                } else {
+                    S "  aes67.conf.xml (AES67 streams): kept unchanged (no CEDAR DNS 8D block; choose In or Out in setup to add it)."
+                }
+            } else {
+                $new = $text
+                if ($wantMode) {
+                    $new = [regex]::Replace($new, $reAsr, "data=""aes67_asr_input=$mode""")
+                    $new = [regex]::Replace($new, $reOp, "data=""aes67_op_input=$mode""")
+                }
+                if ($addr -and $validAdr) { $new = [regex]::Replace($new, $reAdr, "data=""dns8d_rx_address=$addr""") }
+                elseif ($addr) { S "  NOTE: DNS 8D flow address '$addr' ignored - not a multicast IPv4 address (224.0.0.0 - 239.255.255.255)." }
+                if ($new -ne $text) {
+                    if (-not $aesSaved) { Save-ToHistory $aesLive $aesRel }
+                    [IO.File]::WriteAllText($aesLive, $new, (New-Object Text.UTF8Encoding($hadBom)))
+                    Write-Log "aes67.conf.xml: CEDAR DNS mode='$mode' address='$addr'"
+                }
+                $a = [regex]::Match($new, $reAsr).Groups[1].Value
+                $o = [regex]::Match($new, $reOp).Groups[1].Value
+                $d = [regex]::Match($new, $reAdr).Groups[1].Value
+                $how = if ($justConverted) { 'switch added (see above)' } elseif ($new -ne $text) { 'SET as selected (previous file saved)' } else { 'kept unchanged' }
+                S "  aes67.conf.xml (AES67 streams): $how - CEDAR DNS 8D: ASR = $a, operators = $o, DNS flow = $d"
+                if ($justConverted -and -not ($addr -and $validAdr)) {
+                    S "    NOTE: DNS flow = $d is only the example from the GERR test system. Before choosing In, enter this"
+                    S "    site's DNS 8D transmit flow (Dante Controller) in setup or as dns8d_rx_address in aes67.conf.xml."
+                }
+                foreach ($f in @("asr_$a.xml", "op_$o.xml")) {
+                    if (-not (Test-Path -LiteralPath (Join-Path $conf "autoload_configs\aes67_dns\$f"))) {
+                        S "    WARNING: autoload_configs\aes67_dns\$f is missing - SIPServer will not load aes67.conf.xml."
+                    }
+                }
+                foreach ($g in @(@($a, 'asr_dns.xml', 'ASR'), @($o, 'op_dns.xml', 'operator'))) {
+                    $gf = Join-Path $conf "autoload_configs\aes67_dns\$($g[1])"
+                    if ($g[0] -eq 'dns' -and (Test-Path -LiteralPath $gf) -and ([IO.File]::ReadAllText($gf) -match 'NOT MAPPED YET')) {
+                        S "    WARNING: $($g[2]) set to dns, but aes67_dns\$($g[1]) is not mapped yet: the audio still comes straight"
+                        S "    from the matrix. Map the DNS channels in that file (Installation Guide, CEDAR DNS 8D section)."
+                    }
+                }
+                if ($a -eq 'dns' -or $o -eq 'dns') {
+                    S "    DNS in the path: check in Dante Controller that the DNS 8D receives the channels listed in"
+                    S "    aes67_dns\asr_dns.xml and transmits to $d (Installation Guide, CEDAR DNS 8D section)."
+                }
+            }
+        }
+    } catch { S "  aes67.conf.xml: ERROR $($_.Exception.Message)"; Write-Log "ERROR aes67.conf.xml: $($_.Exception.Message)" }
     S "  Other configuration files: kept; any missing file was provided from conf_defaults."
 
     # --- Bundled Vosk engine (optional VoskASR feature, "Install the bundled Vosk ASR engine" checkbox) -----

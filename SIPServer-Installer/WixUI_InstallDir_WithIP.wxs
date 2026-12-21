@@ -119,6 +119,17 @@ Patch dialog sequence:
         <Control Id="TCPEdit" Type="Edit"  X="75" Y="125"	Width="100"	Height="18" Property="TCPADR"   ToolTip="TCP address of SIP server"   />
         <Control Id="UDPLabel" Type="Text" X="75" Y="150"	Width="150"	Height="15" TabSkip="no" Text="&amp;Server UDP IP:" />
         <Control Id="UDPEdit" Type="Edit"  X="75" Y="162"	Width="100"	Height="18" Property="UDPADR"  ToolTip="UDP address of SIP server" />
+        <!-- CEDAR DNS 8D in or out of the AES67 receive path (aes67.conf.xml; Configure-SIPServerConfig.ps1, 2026-12-18) -->
+        <Control Id="DnsLabel" Type="Text" X="75" Y="185" Width="270" Height="11" NoPrefix="yes" Text="CEDAR DNS 8D noise reduction in the ASR / operator audio path:" />
+        <Control Id="DnsCombo" Type="ComboBox" X="75" Y="196" Width="270" Height="16" Property="CEDAR_DNS" ComboList="yes">
+          <ComboBox Property="CEDAR_DNS">
+            <ListItem Value="keep" Text="Keep the current setting (new server: not in the path)" />
+            <ListItem Value="dns" Text="In the path: audio comes back through the DNS 8D" />
+            <ListItem Value="direct" Text="Out of the path: audio straight from the matrix" />
+          </ComboBox>
+        </Control>
+        <Control Id="DnsAdrLabel" Type="Text" X="75" Y="218" Width="100" Height="11" NoPrefix="yes" Text="DNS 8D transmit flow:" />
+        <Control Id="DnsAdrEdit" Type="Edit" X="175" Y="215" Width="100" Height="16" Property="DNS8D_ADDRESS" ToolTip="Multicast address of the DNS 8D's AES67 transmit flow (Dante Controller). Empty = keep the current one." />
 
         <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)" >
           <Publish Event="NewDialog"   Value="VerifyReadyDlg" Condition='NOT Installed' />

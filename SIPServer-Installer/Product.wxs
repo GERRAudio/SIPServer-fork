@@ -186,6 +186,11 @@
 		     current model if complete; a new server gets vosk-model-en-us-0.22-lgraph (zip beside setup), else the bundled small backup. Another name, e.g. vosk-model-en-us-0.22-lgraph, is
 		     installed from <name>.zip next to the MSI (or in VoskModels beside it) when not installed yet. -->
 		<Property Id="VOSK_MODEL" Value="keep" Secure="yes" />
+		<!-- CEDAR_DNS (IP page): keep (default) / dns / direct = the CEDAR DNS 8D in or out of the AES67 receive path of the
+		     ASR and operator endpoints (aes67.conf.xml aes67_asr_input / aes67_op_input). DNS8D_ADDRESS: the DNS 8D's
+		     transmit flow (dns8d_rx_address); empty = keep. Applied by Configure-SIPServerConfig.ps1 (2026-12-18). -->
+		<Property Id="CEDAR_DNS" Value="keep" Secure="yes" />
+		<Property Id="DNS8D_ADDRESS" Secure="yes" />
 		<!-- VOSK_EXISTING: set (to the service's ImagePath) when the VoskASR service already exists on this server.
 		     Read by AppSearch, before the previous version is removed. Keeps the Vosk feature installed and pre-ticks
 		     the checkbox. -->
@@ -201,7 +206,7 @@
 		<CustomAction Id="BackupSIPServerConfig" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec" Execute="immediate" Return="ignore" />
 
 		<SetProperty Id="ConfigureSIPServerConfig"
-					 Value='"[System64Folder]WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "[MyAppFolder]Configure-SIPServerConfig.ps1" -AppDir "[MyAppFolder]." -Backup "[TempFolder]SIPS_ConfigBackup" -OverwriteAsrDialplan "[OVERWRITE_ASRDIALPLAN]" -OverwriteVosk "[OVERWRITE_VOSKCONF]" -TcpAdr "[TCPADR]" -UdpAdr "[UDPADR]" -Upgrading "[WIX_UPGRADE_DETECTED]" -HistoryRoot "[AppRoot]SIPServerConfigBackup" -SummaryPath "[AppRoot]SIPServerConfigBackup\InstallSummary.txt" -Version "[ProductVersion]"'
+					 Value='"[System64Folder]WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "[MyAppFolder]Configure-SIPServerConfig.ps1" -AppDir "[MyAppFolder]." -Backup "[TempFolder]SIPS_ConfigBackup" -OverwriteAsrDialplan "[OVERWRITE_ASRDIALPLAN]" -OverwriteVosk "[OVERWRITE_VOSKCONF]" -TcpAdr "[TCPADR]" -UdpAdr "[UDPADR]" -Upgrading "[WIX_UPGRADE_DETECTED]" -HistoryRoot "[AppRoot]SIPServerConfigBackup" -SummaryPath "[AppRoot]SIPServerConfigBackup\InstallSummary.txt" -Version "[ProductVersion]" -CedarDns "[CEDAR_DNS]" -DnsAddress "[DNS8D_ADDRESS]"'
 					 Before="ConfigureSIPServerConfig"
 					 Sequence="execute" />
 		<CustomAction Id="ConfigureSIPServerConfig" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />

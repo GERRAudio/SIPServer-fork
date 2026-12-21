@@ -1,0 +1,31 @@
+<include>
+  <!-- aes67_asr_input=dns: ASR inputs via the CEDAR DNS 8D.
+
+       DNS 8D SLOT ALLOCATION (8 channels). ASR has priority.
+       DNS receive routing (Dante Controller): DNS RX n <- Dante-AES67 TX n, i.e. the same
+       channels the matrix sends SIPServer in flow 25 / 239.69.0.1. The DNS returns them in its
+       transmit flow (dns8d_rx_address in aes67.conf.xml), stream DNS8D-1-8, index = DNS channel - 1.
+
+         DNS ch | stream index | current user  | Dante-AES67 TX source
+         =======+==============+===============+======================
+            1   | DNS8D-1-8:0  | Operator_1    | TX 01
+            2   | DNS8D-1-8:1  | Operator_2    | TX 02
+            3   | DNS8D-1-8:2  | Operator_3    | TX 03
+            4   | DNS8D-1-8:3  | Operator_4    | TX 04
+            5   | DNS8D-1-8:4  | Operator_5    | TX 05
+            6   | DNS8D-1-8:5  | Operator_6    | TX 06
+            7   | DNS8D-1-8:6  | ASR_Act_1     | TX 07
+            8   | DNS8D-1-8:7  | ASR_Act_2     | TX 08
+
+       ASR claims slots in this order: 7, 8, 6, 5, 4, 3, 2, 1.
+       Adding ASR_Act_3 (repeat downward for 4 and 5):
+         1. Dante Controller: re-route DNS RX 6 to ASR_Act_3's Dante-AES67 TX channel.
+         2. Here: add aes67_asr_act_3_in = DNS8D-1-8:5
+         3. asr_direct.xml: add aes67_asr_act_3_in = its direct stream:index
+         4. op_dns.xml: set aes67_operator_6_in to its direct value (Dante-AES67-1-8:5)
+         5. aes67.conf.xml: add the ASR_Act_3 endpoint, instream = the aes67_asr_act_3_in variable, written like the ASR_Act_1 line
+
+       Do not put pre-process directives inside comments: FreeSWITCH still executes them. -->
+  <X-PRE-PROCESS cmd="set" data="aes67_asr_act_1_in=DNS8D-1-8:6"/>
+  <X-PRE-PROCESS cmd="set" data="aes67_asr_act_2_in=DNS8D-1-8:7"/>
+</include>

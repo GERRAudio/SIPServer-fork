@@ -1,0 +1,6 @@
+<include>
+  <!-- aes67_asr_input=direct: ASR inputs straight from the matrix (DNS bypassed).
+       One line per ASR_Act endpoint: its matrix stream:index (the same as its outstream). -->
+  <X-PRE-PROCESS cmd="set" data="aes67_asr_act_1_in=Dante-AES67-1-8:6"/>
+  <X-PRE-PROCESS cmd="set" data="aes67_asr_act_2_in=Dante-AES67-1-8:7"/>
+</include>

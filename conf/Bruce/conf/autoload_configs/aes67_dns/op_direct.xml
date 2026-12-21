@@ -1,0 +1,9 @@
+<include>
+  <!-- aes67_op_input=direct: operator inputs straight from the matrix (DNS bypassed) -->
+  <X-PRE-PROCESS cmd="set" data="aes67_operator_1_in=Dante-AES67-1-8:0"/>
+  <X-PRE-PROCESS cmd="set" data="aes67_operator_2_in=Dante-AES67-1-8:1"/>
+  <X-PRE-PROCESS cmd="set" data="aes67_operator_3_in=Dante-AES67-1-8:2"/>
+  <X-PRE-PROCESS cmd="set" data="aes67_operator_4_in=Dante-AES67-1-8:3"/>
+  <X-PRE-PROCESS cmd="set" data="aes67_operator_5_in=Dante-AES67-1-8:4"/>
+  <X-PRE-PROCESS cmd="set" data="aes67_operator_6_in=Dante-AES67-1-8:5"/>
+</include>

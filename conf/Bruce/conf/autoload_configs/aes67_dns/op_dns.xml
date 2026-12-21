@@ -1,0 +1,11 @@
+<include>
+  <!-- aes67_op_input=dns: operator inputs via the CEDAR DNS 8D. Slot table and ASR priority rules: asr_dns.xml.
+       An operator whose slot has been taken by an ASR channel must be set to its
+       direct value here (same value as in op_direct.xml). -->
+  <X-PRE-PROCESS cmd="set" data="aes67_operator_1_in=DNS8D-1-8:0"/>
+  <X-PRE-PROCESS cmd="set" data="aes67_operator_2_in=DNS8D-1-8:1"/>
+  <X-PRE-PROCESS cmd="set" data="aes67_operator_3_in=DNS8D-1-8:2"/>
+  <X-PRE-PROCESS cmd="set" data="aes67_operator_4_in=DNS8D-1-8:3"/>
+  <X-PRE-PROCESS cmd="set" data="aes67_operator_5_in=DNS8D-1-8:4"/>
+  <X-PRE-PROCESS cmd="set" data="aes67_operator_6_in=DNS8D-1-8:5"/>
+</include>

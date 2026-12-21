@@ -1,5 +1,21 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <configuration name="aes67.conf" description="AES67 module">
+
+	<!-- ===================== CEDAR DNS 8D: in or out of the receive path =====================
+	     aes67_asr_input  dns    = the ASR channels' audio comes back from the DNS 8D
+	                      direct = straight from the matrix (DNS bypassed)
+	     aes67_op_input   the same for the operator channels
+	     dns8d_rx_address the DNS 8D's AES67 transmit flow (Dante Controller: DNS8D, Transmit, multicast flow)
+	     Which DNS channel serves which endpoint: aes67_dns\asr_dns.xml and op_dns.xml.
+	     Set by the SIPServer installer (option "CEDAR DNS 8D") or by hand, then restart the SIPServer service.
+	     Keep pre-process lines out of comments: FreeSWITCH runs them even there. -->
+	<X-PRE-PROCESS cmd="set" data="dns8d_rx_address=239.69.232.35"/>
+	<X-PRE-PROCESS cmd="set" data="aes67_asr_input=direct"/>
+	<X-PRE-PROCESS cmd="set" data="aes67_op_input=direct"/>
+	<X-PRE-PROCESS cmd="include" data="aes67_dns/asr_$${aes67_asr_input}.xml"/>
+	<X-PRE-PROCESS cmd="include" data="aes67_dns/op_$${aes67_op_input}.xml"/>
+	<!-- ======================================================================================= -->
+
 	<settings>
 		<!--file to play when calls are on hold-->
 		<param name="hold-file" value="silence_stream://-1" />
@@ -68,49 +84,54 @@
 			<param name="rx-address" value="239.69.0.8"/>
 			<param name="allow-multiple-listen" value="1" />
 		</stream>
+		<!-- CEDAR DNS 8D output (receive only): index n = DNS channel n+1 -->
+		<stream name="DNS8D-1-8">
+			<param name="rx-address" value="$${dns8d_rx_address}"/>
+		</stream>
 	</streams>
 	
 		
 	<endpoints>
 		<endpoint name="Operator_1">
-			<param name="instream" value="Dante-AES67-1-8:0" />
+			<param name="instream" value="$${aes67_operator_1_in}" />
 			<param name="outstream" value="Dante-AES67-1-8:0" />
 		</endpoint>
 
 		<endpoint name="Operator_2">
-			<param name="instream" value="Dante-AES67-1-8:1" />
+			<param name="instream" value="$${aes67_operator_2_in}" />
 			<param name="outstream" value="Dante-AES67-1-8:1" />
 		</endpoint>
 
 		<endpoint name="Operator_3">
-			<param name="instream" value="Dante-AES67-1-8:2" />
+			<param name="instream" value="$${aes67_operator_3_in}" />
 			<param name="outstream" value="Dante-AES67-1-8:2" />
 		</endpoint>
 
 		<endpoint name="Operator_4">
-			<param name="instream" value="Dante-AES67-1-8:3" />
+			<param name="instream" value="$${aes67_operator_4_in}" />
 			<param name="outstream" value="Dante-AES67-1-8:3" />
 		</endpoint>
 
 		<endpoint name="Operator_5">
-			<param name="instream" value="Dante-AES67-1-8:4" />
+			<param name="instream" value="$${aes67_operator_5_in}" />
 			<param name="outstream" value="Dante-AES67-1-8:4" />
 		</endpoint>
 
 		<endpoint name="Operator_6">
-			<param name="instream" value="Dante-AES67-1-8:5" />
+			<param name="instream" value="$${aes67_operator_6_in}" />
 			<param name="outstream" value="Dante-AES67-1-8:5" />
 		</endpoint>
 
 		
 		<!--ASR_Act_1 through ASR_Act_xx autodetected by the code on startup - asr operators, add more above here, autodetected by the code-->
+		<!-- instream: aes67_dns\asr_dns.xml or asr_direct.xml (aes67_asr_input above); outstream always straight to the matrix -->
 		<endpoint name="ASR_Act_1">
-			<param name="instream" value="Dante-AES67-1-8:6" />
+			<param name="instream" value="$${aes67_asr_act_1_in}" />
 			<param name="outstream" value="Dante-AES67-1-8:6" />
 		</endpoint>
 		
 		<endpoint name="ASR_Act_2">
-			<param name="instream" value="Dante-AES67-1-8:7" />
+			<param name="instream" value="$${aes67_asr_act_2_in}" />
 			<param name="outstream" value="Dante-AES67-1-8:7" />
 		</endpoint>
 
