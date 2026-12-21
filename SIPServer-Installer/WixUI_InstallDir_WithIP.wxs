@@ -128,8 +128,8 @@ Patch dialog sequence:
             <ListItem Value="direct" Text="Out of the path: audio straight from the matrix" />
           </ComboBox>
         </Control>
-        <Control Id="DnsAdrLabel" Type="Text" X="75" Y="218" Width="100" Height="11" NoPrefix="yes" Text="DNS 8D transmit flow:" />
-        <Control Id="DnsAdrEdit" Type="Edit" X="175" Y="215" Width="100" Height="16" Property="DNS8D_ADDRESS" ToolTip="Multicast address of the DNS 8D's AES67 transmit flow (Dante Controller). Empty = keep the current one." />
+        <Control Id="DnsAdrLabel" Type="Text" X="75" Y="218" Width="165" Height="11" NoPrefix="yes" Text="DNS 8D transmit address (e.g. 239.69.232.35):" />
+        <Control Id="DnsAdrEdit" Type="Edit" X="245" Y="215" Width="80" Height="16" Property="DNS8D_ADDRESS" ToolTip="The multicast IP address the DNS 8D sends its audio to: Dante Controller, DNS 8D, Device View, Transmit tab (no port). Empty = keep the current one." />
 
         <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)" >
           <Publish Event="NewDialog"   Value="VerifyReadyDlg" Condition='NOT Installed' />
