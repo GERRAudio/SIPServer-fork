@@ -3,7 +3,9 @@
 
 #include <gst/gst.h>
 #include <switch.h>
-#define MOD_AES_VERSION_DATE "2026-12-13b"
+#define MOD_AES_VERSION_DATE "2026-12-23a"
+/* queued-audio diagnostics (aes67 queues / aes67 queuelog), mod_aes67.c */
+void aes67_queue_heartbeat(void);
 #define DIRECTION_TX 1 << 0
 #define DIRECTION_RX 1 << 1
 

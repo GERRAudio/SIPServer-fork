@@ -3498,6 +3498,186 @@ static switch_status_t list_endpoints(switch_stream_handle_t *stream)
 	return SWITCH_STATUS_SUCCESS;
 }
 
+/* Queued-audio diagnostics (22 Dec 2026, site memory growth). The TX appsrcs set max-bytes but neither "block" nor
+ * "leaky-type", so past max-bytes GStreamer only signals and keeps queuing: a stalled TX pipeline (udpsink waits on the
+ * PTP clock) grows them without limit, and the backlog is also heard as extra delay. These report the queue levels;
+ * they change nothing. 'aes67 queues' prints them, 'aes67 queuelog on' logs one line per stream every heartbeat (20 s). */
+static volatile gint queue_log_active = 0;
+
+static void sum_pipeline_queues(g_stream_t *gs, const char *sname, switch_stream_handle_t *out)
+{
+	GstIterator *iter;
+	GValue item = G_VALUE_INIT;
+	guint64 src_total = 0, src_max = 0, q_total = 0;
+	int src_count = 0, src_over = 0;
+	char src_max_name[64] = "-";
+	gboolean done = FALSE;
+	GstState cur = GST_STATE_VOID_PENDING, pending = GST_STATE_VOID_PENDING;
+	char state[48];
+
+	if (!gs || !gs->pipeline) return;
+	iter = gst_bin_iterate_elements(GST_BIN(gs->pipeline));
+	while (!done) {
+		switch (gst_iterator_next(iter, &item)) {
+		case GST_ITERATOR_OK: {
+			GstElement *element = g_value_get_object(&item);
+			GstElementFactory *factory = gst_element_get_factory(element);
+			const gchar *fname = factory ? gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)) : NULL;
+			if (fname && !g_strcmp0(fname, "appsrc")) {
+				guint64 bytes = 0, maxb = 0;
+				g_object_get(element, "current-level-bytes", &bytes, "max-bytes", &maxb, NULL);
+				src_count++;
+				src_total += bytes;
+				if (maxb && bytes > maxb) src_over++;
+				if (bytes > src_max) {
+					gchar *n = gst_element_get_name(element);
+					src_max = bytes;
+					switch_copy_string(src_max_name, n ? n : "?", sizeof(src_max_name));
+					g_free(n);
+				}
+				if (out && bytes > maxb) {
+					gchar *n = gst_element_get_name(element);
+					out->write_function(out, "    %s: %" G_GUINT64_FORMAT " bytes queued (max-bytes %" G_GUINT64_FORMAT ")\n",
+										n ? n : "?", bytes, maxb);
+					g_free(n);
+				}
+			} else if (fname && (!g_strcmp0(fname, "queue") || !g_strcmp0(fname, "ts-queue"))) {
+				guint qb = 0;
+				g_object_get(element, "current-level-bytes", &qb, NULL);
+				q_total += qb;
+			}
+			g_value_reset(&item);
+			break;
+		}
+		case GST_ITERATOR_RESYNC:
+			gst_iterator_resync(iter);
+			src_total = src_max = q_total = 0;
+			src_count = src_over = 0;
+			switch_copy_string(src_max_name, "-", sizeof(src_max_name));
+			break;
+		default:
+			done = TRUE;
+			break;
+		}
+	}
+	g_value_unset(&item);
+	gst_iterator_free(iter);
+
+	/* pipeline state and PTP sync: a TX pipeline that is not PLAYING, or not synced, is where audio would queue */
+	gst_element_get_state(GST_ELEMENT(gs->pipeline), &cur, &pending, 0);
+	g_snprintf(state, sizeof(state), "%s%s%s", gst_element_state_get_name(cur), pending != GST_STATE_VOID_PENDING ? "->" : "",
+			   pending != GST_STATE_VOID_PENDING ? gst_element_state_get_name(pending) : "");
+
+	if (out) {
+		out->write_function(out, "%s: tx appsrc %d, queued %" G_GUINT64_FORMAT " KB (largest %" G_GUINT64_FORMAT " KB on %s, %d over max-bytes), queues %" G_GUINT64_FORMAT " KB, state %s, ptp %s%s\n",
+							sname, src_count, src_total / 1024, src_max / 1024, src_max_name, src_over, q_total / 1024, state,
+							g_atomic_int_get(&gs->clock_sync) ? "synced" : "NOT synced", gs->pause_backup_sender ? ", backup paused" : "");
+	} else {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
+						  "AES67 queues %s: tx appsrc %d, queued %" G_GUINT64_FORMAT " KB (largest %" G_GUINT64_FORMAT " KB on %s, %d over max-bytes), queues %" G_GUINT64_FORMAT " KB, state %s, ptp %s%s\n",
+						  sname, src_count, src_total / 1024, src_max / 1024, src_max_name, src_over, q_total / 1024, state,
+						  g_atomic_int_get(&gs->clock_sync) ? "synced" : "NOT synced", gs->pause_backup_sender ? ", backup paused" : "");
+	}
+}
+
+static void report_stream_queues(switch_stream_handle_t *out)
+{
+	switch_hash_index_t *hi;
+	int skipped = 0;
+
+	if (g_atomic_int_get(&aes67_globals.destroying_streams)) {
+		if (out) out->write_function(out, "streams are being created or torn down - try again\n");
+		return;
+	}
+	switch_mutex_lock(aes67_globals.sh_shtreams_lock);
+	for (hi = switch_core_hash_first(aes67_globals.sh_streams); hi; hi = switch_core_hash_next(&hi)) {
+		void *val;
+		shared_audio_stream_t *s;
+		switch_core_hash_this(hi, NULL, NULL, &val);
+		s = val;
+		if (!s || !s->stream || !g_atomic_int_get(&s->stream->pipeline_active)) continue;
+		if (STREAM_READER_TRYLOCK(s)) {
+			sum_pipeline_queues(s->stream, s->name, out);
+			STREAM_READER_UNLOCK(s);
+		} else {
+			skipped++;
+		}
+	}
+	switch_mutex_unlock(aes67_globals.sh_shtreams_lock);
+	if (out && skipped) out->write_function(out, "(%d stream(s) busy, not read)\n", skipped);
+}
+
+void aes67_queue_heartbeat(void)
+{
+	if (g_atomic_int_get(&queue_log_active)) report_stream_queues(NULL);
+}
+
+#ifdef AES67_STALL_TEST
+/* TEST BUILDS ONLY (never shipped): 'aes67 teststall <stream> <ms>' blocks the TX sink pad for <ms>, as a stalled
+ * PTP-clocked udpsink would, to show what the TX appsrc queues do during and after a stall. */
+typedef struct { GstPad *pad; gulong id; guint ms; } aes67_stall_t;
+
+static GstPadProbeReturn aes67_stall_probe(GstPad *pad, GstPadProbeInfo *info, gpointer u)
+{
+	return GST_PAD_PROBE_OK; /* stay blocked until the probe is removed */
+}
+
+static gpointer aes67_stall_release(gpointer d)
+{
+	aes67_stall_t *s = d;
+	g_usleep((gulong)s->ms * 1000);
+	gst_pad_remove_probe(s->pad, s->id);
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "teststall: released after %u ms\n", s->ms);
+	gst_object_unref(s->pad);
+	g_free(s);
+	return NULL;
+}
+
+static void aes67_test_stall(switch_stream_handle_t *out, const char *name, const char *ms_s)
+{
+	shared_audio_stream_t *astream;
+	GstElement *sink = NULL;
+	guint ms = ms_s ? (guint)atoi(ms_s) : 0;
+
+	if (!name || ms < 1 || ms > 3600000) {
+		out->write_function(out, "usage: aes67 teststall <stream> <ms 1-3600000>\n");
+		return;
+	}
+	astream = switch_core_hash_find_locked(aes67_globals.sh_streams, name, aes67_globals.sh_shtreams_lock);
+	if (!astream || !astream->stream || !astream->stream->pipeline) {
+		out->write_function(out, "Stream not found\n");
+		return;
+	}
+	if (!STREAM_READER_TRYLOCK(astream)) {
+		out->write_function(out, "Stream locked, retry\n");
+		return;
+	}
+	sink = gst_bin_get_by_name(GST_BIN(astream->stream->pipeline), "tx-sink");
+	if (sink) {
+		aes67_stall_t *s = g_new0(aes67_stall_t, 1);
+		s->pad = gst_element_get_static_pad(sink, "sink");
+		s->ms = ms;
+		s->id = s->pad ? gst_pad_add_probe(s->pad, GST_PAD_PROBE_TYPE_BLOCK | GST_PAD_PROBE_TYPE_BUFFER |
+														 GST_PAD_PROBE_TYPE_BUFFER_LIST, aes67_stall_probe, NULL, NULL)
+					   : 0;
+		if (s->id) {
+			GThread *t = g_thread_new("aes67-teststall", aes67_stall_release, s);
+			g_thread_unref(t);
+			out->write_function(out, "TX sink of %s blocked for %u ms\n", name, ms);
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "teststall: %s TX blocked for %u ms\n", name, ms);
+		} else {
+			if (s->pad) gst_object_unref(s->pad);
+			g_free(s);
+			out->write_function(out, "could not block the TX sink pad\n");
+		}
+		gst_object_unref(sink);
+	} else {
+		out->write_function(out, "no TX sink in %s\n", name);
+	}
+	STREAM_READER_UNLOCK(astream);
+}
+#endif
+
 void check_all_streams_memory_pressure(void)
 {
 	switch_hash_index_t *hi;
@@ -3583,7 +3763,9 @@ SWITCH_STANDARD_API(aes_cmd)
 							   "aes67 rtpstats <stream>\n"
 							   "aes67 txflow <stream> <on|off>\n"
 							   "aes67 reloadconf\n"
-							   "aes67 dump <stream> <dotfile name>\n" 
+							   "aes67 dump <stream> <dotfile name>\n"
+							   "aes67 queues  (queued audio per stream)\n"
+							   "aes67 queuelog <on|off>  (log queued audio every 20 s)\n"
 #ifdef _WIN32
 							   "(cmds below never hangup calls & clrbufs will only act when no calls are active)\n"
 							   "aes67 autocleanmem <on|off>\n"
@@ -3766,6 +3948,20 @@ SWITCH_STANDARD_API(aes_cmd)
 		stream->write_function(stream, "\tchars: %d\n", g_alloc_counts.chars);
 	} else if (!strcasecmp(argv[0], "version")) {
 		stream->write_function(stream, "mod_aes67 version date: %s\n", MOD_AES_VERSION_DATE);
+	} else if (!strcasecmp(argv[0], "queues")) {
+		report_stream_queues(stream);
+#ifdef AES67_STALL_TEST
+	} else if (!strcasecmp(argv[0], "teststall")) {
+		aes67_test_stall(stream, argc > 1 ? argv[1] : NULL, argc > 2 ? argv[2] : NULL);
+#endif
+	} else if (!strcasecmp(argv[0], "queuelog")) {
+		if (argc > 1 && !strcasecmp(argv[1], "on")) {
+			g_atomic_int_set(&queue_log_active, 1);
+		} else if (argc > 1 && !strcasecmp(argv[1], "off")) {
+			g_atomic_int_set(&queue_log_active, 0);
+		}
+		stream->write_function(stream, "queuelog is %s (one NOTICE line per stream every heartbeat, 20 s)\n",
+							   g_atomic_int_get(&queue_log_active) ? "on" : "off");
 	}
 #ifdef _WIN32
 	else if (!strcasecmp(argv[0], "autocleanmem")) {

@@ -1173,6 +1173,12 @@ g_stream_t *create_pipeline(pipeline_data_t *data, event_callback_t *error_cb)
 			g_object_set(appsrc, "is-live", TRUE, NULL);
 			/* Second * 3 allows a little bit of headroom */
 			g_object_set(appsrc, "max-bytes", data->codec_ms * data->sample_rate * 2 * 3 / 1000, NULL);
+#ifndef AES67_NO_TX_LEAKY
+			/* 2026-12-22: without block or leaky-type, max-bytes is only a signal and the queue keeps growing while
+			 * the TX side is stalled (memory growth on the server, delay that grows during long calls). Drop the
+			 * oldest audio instead, so at most max-bytes (3 frames) waits: GST_APP_LEAKY_TYPE_DOWNSTREAM (GStreamer 1.20+). */
+			g_object_set(appsrc, "leaky-type", 2, NULL);
+#endif
 
 			g_object_set(appsrc, "caps", caps, NULL);
 			DA_gst_caps_unref(caps);

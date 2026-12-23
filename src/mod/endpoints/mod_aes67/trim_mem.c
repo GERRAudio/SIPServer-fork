@@ -114,6 +114,8 @@ void heartbeat_callback(switch_event_t *event)
 	static volatile gint call_count = 0;
 	g_atomic_int_add(&call_count, 1);
 
+	aes67_queue_heartbeat(); /* logs queued audio per stream when 'aes67 queuelog on' */
+
 	gint threshold = (gint)(((3600L / 20L) * g_atomic_int_get(&interval_min)) / 60L);
 
 	if (g_atomic_int_get(&call_count) >= threshold) {
