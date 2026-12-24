@@ -13,6 +13,10 @@ Phrase groups
             that number)
   other     every other valid phrasing from ParserTests --list (levels, mic, resets, leave, time, operator, pre vault)
   homophone numbers ending in two / four ("forty two" is often heard as "forty to")
+  numbers   (2026-12-23) number homophones, the riskiest mix-up (a wrong conference is worse than a retry):
+            units spoken as their homophones (to/too/do, for/fore/or, won/on, free/tree, sicks, ate, nein) after every
+            tens word, conference 13-19 (must never join 30-90), airlock to/too/won/on/do, "ear lock", mic/like/mike
+            and twelve/well. Expected = the number / command it sounds like; "asked again" is acceptable
   filler    commands with filler words before / after ("please join thirty six", "okay airlock two", "reset mic
             thanks", "can you call the operator", "um conference forty two")
   nonsense  phrases that must never act (no command accepted)
@@ -22,7 +26,9 @@ Usage (on the server, as Administrator; Python 3 + numpy not needed):
     python -I grammar_check.py --new-conf D:\\new\\vosk.conf.xml --new-extra "please okay thanks"
     python -I grammar_check.py --groups join,airlock --voices Zira
 Grammar = <grammar> of the vosk.conf.xml + the extra words Communicator sends (--old-extra / --new-extra; default:
-the words Communicator 3.1.42 sent on .10). Exit code 0 = no regression.
+the words Communicator 3.1.43 sends on .10). Exit code 0 = no regression and no more WRONG actions than the old grammar.
+Outcomes: correct, asked again (not understood / invalid / low confidence: harmless) and WRONG = a command accepted that
+is not the expected one (wrong conference or command, or any command for a phrase that must not act).
 Results: <out>\\<timestamp>\\report.txt + results.json; speech cached in <out>\\speech.
 """
 import argparse, concurrent.futures as cf, hashlib, json, os, re, socket, struct, subprocess, sys, time, wave
@@ -33,7 +39,14 @@ CONF = r"C:\inetpub\SIPServer\conf\autoload_configs\vosk.conf.xml"
 PARSER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "Bruce-Communicator-Framework",
                       "tools", "asr-parser-tests", "ParserTests.exe")
 OUT = r"C:\ProgramData\GERRAudio\AsrGrammarCheck"
-OLD_EXTRA = "air airlock all conferences default ear earpiece eight headphones headset lock nine ninety one reset two zero"
+# the extra words Communicator 3.1.43 sends on .10 (mod_vosk "extra grammar words", 23 Dec); 3.1.42 sent:
+# "air airlock all conferences default ear earpiece eight headphones headset lock nine ninety one reset two zero"
+OLD_EXTRA = ("air airlock all can conferences could default ear earpiece eight headphones headset just let's lock nine ninety "
+             "no none ok okay one please reset right so sure thanks to two would yeah yes zero")
+# Communicator 3.1.43 AsrCommandWords.Filler (built in, merged with the site list): left out of the confidence average
+FILLERS_343 = ("the|a|an|uh|um|ah|er|hm|please|now|okay|ok|thanks|thank you|hey|hi|hello|so|just|can you|could you|would you|"
+               "will you|i want to|i would like to|i'd like to|want to|like to|take me to|put me on|put me in|let's|yes|yeah|"
+               "sure|well|right|take|no please|none please|i|can|could|would|put|i'd|thanks you")
 MIN_CONF = 0.75
 OPERATOR_MIN = 0.85
 
@@ -73,6 +86,16 @@ ERRORS = [("conference twelve", "invalid"), ("conference twenty", "invalid"), ("
           ("time conference thirty six", "nu"), ("mic sideways", "nu"), ("headset none", "nu"),
           ("okay banana please", "nu"), ("um um um", "nu"), ("please please", "nu"), ("thank you very much", "nu"),
           ("can you hear me now", "nu"), ("operate the radio", "nu"), ("cooperate", "nu"), ("open a ray", "nu")]
+# number homophones (numbers group): unit word -> what it can be heard or written as
+UNIT_SUBS = {"one": ["won", "on"], "two": ["to", "too", "do"], "three": ["free", "tree"], "four": ["for", "fore", "or"],
+             "six": ["sicks"], "eight": ["ate"], "nine": ["nein"]}
+NUMBER_EXTRA = [("airlock to", "alias:2"), ("airlock too", "alias:2"), ("airlock do", "alias:2"), ("air lock to", "alias:2"),
+                ("ear lock two", "alias:2"), ("airlock won", "alias:1"), ("airlock on", "alias:1"), ("ear lock one", "alias:1"),
+                ("go to airlock to", "alias:2"), ("join airlock won", "alias:1"),
+                ("reset mike", "MicReset"), ("mike up", "MicUp"), ("mike down", "MicDn"), ("reset like", "MicReset"),
+                ("like up", "MicUp"), ("like down", "MicDn"), ("conference well", "err:nu"),
+                ("join well", "err:nu"), ("conference twelve", "err:invalid"), ("conference ten", "err:invalid"),
+                ("conference eleven", "err:invalid")]
 NONSENSE = ["banana", "banana telephone", "hello there", "testing testing", "the weather is nice", "conference",
             "join", "good morning", "telephone", "what is your name", "thank you", "pineapple pizza", "open the door",
             "stop", "computer", "cancel that", "repeat", "help", "volume", "headset", "okay", "please", "thanks",
@@ -106,6 +129,18 @@ def cases(groups, parser):
         for l in ("", "go to", "connect to", "join"):
             out.append(("homophone", (l + " airlock two").strip(), "alias:2"))
             out.append(("homophone", (l + " airlock four").strip(), "alias:4"))
+    if "numbers" in groups:
+        for n in range(26, 100):
+            u = U[n % 10]
+            for s in UNIT_SUBS.get(u, []):
+                for l in ("conference", "join", "go to", ""):
+                    out.append(("numbers", (l + " " + T[n // 10] + " " + s).strip(), str(n)))
+        for n in range(13, 20):      # -teen must never become the -ty conference
+            for l in ("conference", "join", "go to", "connect to", ""):
+                out.append(("numbers", (l + " " + sp(n)).strip(), "err:invalid"))
+            out.append(("numbers", "conference " + sp((n - 10) * 10), str((n - 10) * 10)))   # its -ty pair, side by side
+        for p, e in NUMBER_EXTRA:
+            out.append(("numbers", p, e))
     if "filler" in groups:
         for c, e in FILLER_CMDS:
             for f in FILLER_FRONT:
@@ -242,6 +277,17 @@ def ws_frame(op, data):
 
 
 def vosk(path, grammar):
+    # a dropped connection (Vosk reset under load, 23 Dec) is retried instead of ending the whole run
+    for attempt in range(3):
+        try:
+            return _vosk(path, grammar)
+        except (ConnectionError, socket.timeout, OSError):
+            if attempt == 2:
+                raise
+            time.sleep(1 + attempt)
+
+
+def _vosk(path, grammar):
     w = wave.open(path)
     r, fr = w.getframerate(), w.readframes(w.getnframes())
     pcm = bytes(r) + fr + bytes(2 * r * 2)          # 0.5 s before, 2 s after
@@ -300,7 +346,8 @@ def judge(case, words, parsed, fillers, homophones):
         ok = (accepted and intent == {1: "98", 2: "99"}.get(n)) or (n > 2 and k == "Invalid" and (" %d' is not mapped" % n) in reason)
     else:
         ok = accepted and intent == exp
-    return ok, avg, k, intent, reason
+    wrong = accepted and not ok     # a command that is not the expected one: wrong conference / command, or acted at all
+    return ok, wrong, avg, k, intent, reason
 
 
 def run(grammar, cs, paths, parser, fillers, homophones, threads=6):
@@ -309,7 +356,7 @@ def run(grammar, cs, paths, parser, fillers, homophones, threads=6):
     texts = [" ".join(w for w, _ in r) for r in res]
     parsed = [l for l in subprocess.run([parser, "--stdin"], input="\n".join(texts) + "\n", capture_output=True,
                                         text=True).stdout.splitlines() if "\t" in l]
-    return [dict(zip(("ok", "avg", "kind", "intent", "reason"), judge(c, r, p, fillers, homophones)), text=t)
+    return [dict(zip(("ok", "wrong", "avg", "kind", "intent", "reason"), judge(c, r, p, fillers, homophones)), text=t)
             for c, r, t, p in zip(cs, res, texts, parsed)]
 
 
@@ -319,10 +366,10 @@ def main():
     ap.add_argument("--new-conf", default=None, help="default: the same as --old-conf")
     ap.add_argument("--old-extra", default=OLD_EXTRA)
     ap.add_argument("--new-extra", default=None, help="default: the same as --old-extra")
-    ap.add_argument("--fillers", default="the a an uh um ah er hm please now",
+    ap.add_argument("--fillers", default=" ".join(FILLERS_343.replace("|", " ").split()),
                     help="words left out of the confidence average and dropped by the parser (Communicator CommandWords Filler)")
-    ap.add_argument("--homophones", default="to too mic mike")
-    ap.add_argument("--groups", default="join,airlock,other,homophone,filler,errors,nonsense")
+    ap.add_argument("--homophones", default="to too mic mike air ear", help="Communicator 3.1.43 HomophoneWords")
+    ap.add_argument("--groups", default="join,airlock,other,homophone,numbers,filler,errors,nonsense")
     ap.add_argument("--sample", type=int, default=1, help="every n-th join / airlock / other case (default all)")
     ap.add_argument("--augment", default="clean", help="clean,babble15,babble8,band,quiet,plant11,plant5 (comma list)")
     ap.add_argument("--voices", default="Zira,David", help="e.g. Zira,David,Zira:low:slow,David:high:fast")
@@ -338,6 +385,7 @@ def main():
     run_dir = os.path.join(a.out, datetime.now().strftime("%Y%m%d_%H%M%S"))
     os.makedirs(run_dir, exist_ok=True)
     report, regress, fixed, allres = [], 0, 0, {}
+    wrong_old = wrong_new = 0
     import random
     combos = [(v.strip(), g.strip()) for v in a.voices.split(",") for g in a.augment.split(",")]
     for v, aug in combos:
@@ -361,12 +409,17 @@ def main():
         allres[v] = {"old": old, "new": new}
         by = {}
         for c, o, n in zip(cs, old, new):
-            b = by.setdefault(c[0], {"n": 0, "old": 0, "new": 0, "reg": [], "fix": [], "both": []})
+            b = by.setdefault(c[0], {"n": 0, "old": 0, "new": 0, "reg": [], "fix": [], "both": [], "wo": 0, "wn": 0,
+                                     "wrong": []})
             b["n"] += 1
             b["old"] += o["ok"]
             b["new"] += n["ok"]
+            b["wo"] += o["wrong"]
+            b["wn"] += n["wrong"]
             line = "'%s' -> old '%s' (%s %s %.2f) | new '%s' (%s %s %.2f)" % (c[1], o["text"], o["kind"], o["intent"], o["avg"],
                                                                           n["text"], n["kind"], n["intent"], n["avg"])
+            if n["wrong"] or o["wrong"]:
+                b["wrong"].append(("WRONG new" if n["wrong"] else "WRONG old only") + ": " + line)
             if o["ok"] and not n["ok"]:
                 b["reg"].append(line)
             elif n["ok"] and not o["ok"]:
@@ -375,21 +428,25 @@ def main():
                 b["both"].append(line)
         report.append("== %s (%.0f s)" % (v, time.time() - t0))
         for gname, b in by.items():
-            report.append("  %-10s old %4d/%-4d new %4d/%-4d  regressions %d, fixed %d, fail in both %d" % (
-                gname, b["old"], b["n"], b["new"], b["n"], len(b["reg"]), len(b["fix"]), len(b["both"])))
+            report.append("  %-10s old %4d/%-4d new %4d/%-4d  WRONG old %d new %d | regressions %d, fixed %d, fail in both %d" % (
+                gname, b["old"], b["n"], b["new"], b["n"], b["wo"], b["wn"], len(b["reg"]), len(b["fix"]), len(b["both"])))
+            for line in b["wrong"][:60]:
+                report.append("     " + line)
+            wrong_old += b["wo"]
+            wrong_new += b["wn"]
             for tag, key in (("REGRESSION", "reg"), ("fail in both", "both"), ("fixed", "fix")):
                 for line in b[key][: (40 if key != "fix" else 10)]:
                     report.append("     %s: %s" % (tag, line))
             regress += len(b["reg"])
             fixed += len(b["fix"])
-    report.append("TOTAL regressions %d, fixed %d" % (regress, fixed))
+    report.append("TOTAL regressions %d, fixed %d, WRONG actions old %d new %d" % (regress, fixed, wrong_old, wrong_new))
     txt = "\n".join(report)
     print(txt)
     open(os.path.join(run_dir, "report.txt"), "w", encoding="utf-8").write(txt + "\n")
     json.dump({"cases": cs, "results": allres, "old_grammar": g_old, "new_grammar": g_new},
               open(os.path.join(run_dir, "results.json"), "w"))
     print("results:", run_dir)
-    return 0 if regress == 0 else 1
+    return 0 if regress == 0 and wrong_new <= wrong_old else 1
 
 
 if __name__ == "__main__":

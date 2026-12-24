@@ -15,7 +15,10 @@
 	<?define CustomConfHarvestDir = "..\conf\Bruce\conf" ?>
 	<!-- VC++ runtime DLLs from the same toolset redist as the merge module (VSRedistDir = ...\Redist\MSVC\<ver>\MergeModules\),
 	     installed app-local next to SIPServer.exe (see VCRuntime* components). -->
+	<!-- 2026-12-24: the wixproj passes VCRuntimeCrtDir (VS 18 Microsoft.VC145.CRT, 14.5x) when VS 18 is installed -->
+	<?ifndef VCRuntimeCrtDir ?>
 	<?define VCRuntimeCrtDir = "$(var.VSRedistDir)..\x64\Microsoft.VC143.CRT" ?>
+	<?endif ?>
 
 	<Package Name="IP Telephony &#13;&#10;SIPServer v$(var.SIPServerVersion)-msi v$(var.MSIVersion)"
 		   Language="1033"
@@ -516,6 +519,10 @@
 			<Component Id="StartSIPServerScript" Guid="5D8A3C61-2B7E-4F94-A0C5-9E6B1D7F3A28">
 				<File Id="StartSIPServerPs1" Source="$(var.IconsEtcHarvestDir)\Start-SIPServer.ps1" KeyPath="yes" />
 			</Component>
+			<!-- 2026-12-24: StopSvc / StopVoskSvc wait for the services and end leftover processes (used from the next upgrade on) -->
+			<Component Id="StopServicesScript" Guid="7C4E2A19-8B3D-4F6E-9A15-2D7B4C8E6F31">
+				<File Id="StopServicesPs1" Source="$(var.IconsEtcHarvestDir)\Stop-Services.ps1" KeyPath="yes" />
+			</Component>
 			<Component Id="readme.txt" Guid="2A142FE7-4D4D-43F8-AD24-A8144543933B">
 				<File Id="readme.txt" Source="$(var.IconsEtcHarvestDir)\readme.txt" KeyPath="yes" />
 			</Component>
@@ -596,11 +603,11 @@
 			</Files>
 		</ComponentGroup>
 
-		<CustomAction Id="StopApp" ExeCommand='cmd.exe /c  echo Stopping SIPServer... please do not close window &amp;&amp; [MyAppFolder]\SIPServer.exe -stop 2>NUL >NUL &amp;&amp; taskkill /F /IM gst-ptp-helper.exe 2>NUL >NUL' Directory="MyAppFolder" Execute="deferred" Return="ignore" Impersonate="no" />
-		<CustomAction Id="StopSvc" ExeCommand='cmd.exe /c echo Stopping service... please do not close window &amp;&amp; sc stop SIPServer 2>NUL >NUL &amp;&amp; sc stop "SIP Server" 2>NUL >NUL' Directory="MyAppFolder" Execute="deferred" Return="ignore" Impersonate="no" />
+		<CustomAction Id="StopApp" ExeCommand='cmd.exe /c  echo Stopping SIPServer... please do not close window &amp;&amp; [MyAppFolder]\SIPServer.exe -stop 2>NUL >NUL &amp; taskkill /F /IM gst-ptp-helper.exe 2>NUL >NUL' Directory="MyAppFolder" Execute="deferred" Return="ignore" Impersonate="no" />
+		<CustomAction Id="StopSvc" ExeCommand='cmd.exe /c echo Stopping service... please do not close window &amp; sc stop SIPServer 2>NUL >NUL &amp; sc stop &quot;SIP Server&quot; 2>NUL >NUL &amp; if exist &quot;[MyAppFolder]Stop-Services.ps1&quot; &quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[MyAppFolder]Stop-Services.ps1&quot; -Services SIPServer,&quot;SIP Server&quot; -Processes SIPServer,gst-ptp-helper -TimeoutSec 60' Directory="MyAppFolder" Execute="deferred" Return="ignore" Impersonate="no" />
 		<CustomAction Id="DeleteSvc" ExeCommand='cmd.exe /c echo Uninstalling service... please do not close window &amp;&amp; sc delete SIPServer 2>NUL >NUL &amp; sc delete "SIP Server" 2>NUL >NUL' Directory="MyAppFolder" Execute="deferred" Return="ignore" Impersonate="no" />
 
-		<CustomAction Id="StopVoskSvc" ExeCommand='cmd.exe /c echo Stopping ASR service... please do not close window &amp;&amp; sc stop VoskASR 2>NUL >NUL &amp;' Directory="MyAppFolder" Execute="deferred" Return="ignore" Impersonate="no" />
+		<CustomAction Id="StopVoskSvc" ExeCommand='cmd.exe /c echo Stopping ASR service... please do not close window &amp; sc stop VoskASR 2>NUL >NUL &amp; if exist &quot;[MyAppFolder]Stop-Services.ps1&quot; &quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[MyAppFolder]Stop-Services.ps1&quot; -Services VoskASR -Processes vosk_server -TimeoutSec 30' Directory="MyAppFolder" Execute="deferred" Return="ignore" Impersonate="no" />
 		<CustomAction Id="DeleteVoskSvc" ExeCommand='cmd.exe /c echo Uninstalling service... please do not close window &amp;&amp; sc delete VoskASR 2>NUL >NUL' Directory="MyAppFolder" Execute="deferred" Return="ignore" Impersonate="no" />
 
 		<CustomAction Id="Backup" ExeCommand='cmd.exe /c echo Backing up... please do not close window. This may take some time depending on the size of the log files. &amp;&amp; XCOPY [MyAppFolder] [AppRoot]\SIPServerTemp /Y/C/H/E/J/K/O/Q/I >NUL 2>NUL' Directory="AppRoot" Execute="deferred" Return="ignore" Impersonate="no" />

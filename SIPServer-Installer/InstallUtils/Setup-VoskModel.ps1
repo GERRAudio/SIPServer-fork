@@ -269,7 +269,10 @@ try {
     # vosk_server.exe, which always listened on all interfaces).
     $extraArgs = '60 0 0.0.0.0'
     if ($PrevParamsFile -and (Test-Path -LiteralPath $PrevParamsFile)) {
-        $m = [regex]::Match((Get-Content -LiteralPath $PrevParamsFile -Raw), 'AppParameters\s+REG_\w+\s+(.+?)\s+(\d+)((?:[ \t]+\S+)*)[ \t\r]*$', 'Multiline')
+        # "$(...)": an empty file (new server: no VoskASR service yet) reads as $null and Match threw (2026-12-23 fix;
+        # the error skipped the model setup, so a new server ran the small backup model instead of the production one).
+        # A [string] cast is not enough in PowerShell 5.1: it still passes $null.
+        $m = [regex]::Match("$(Get-Content -LiteralPath $PrevParamsFile -Raw)", 'AppParameters\s+REG_\w+\s+(.+?)\s+(\d+)((?:[ \t]+\S+)*)[ \t\r]*$', 'Multiline')
         if ($m.Success) {
             $prevModel = $m.Groups[1].Value.Trim('"'); $port = [int]$m.Groups[2].Value
             if ($m.Groups[3].Value.Trim()) { $extraArgs = $m.Groups[3].Value.Trim() }   # the site's own options are kept
@@ -277,6 +280,24 @@ try {
         Remove-Item -LiteralPath $PrevParamsFile -Force -ErrorAction SilentlyContinue
     }
     Write-Log "previous service model='$prevModel' port=$port options='$extraArgs'"
+
+    # 2026-12-24: the production model, installed or from its zip beside the MSI; '' when neither is available.
+    # Used when a previous install left the service on a missing / incomplete model, or on the small backup model
+    # (1.22-1.23 new servers ran it by mistake, 18-23 Dec).
+    function Resolve-ProductionModel {
+        $d = Join-Path $modelsDir $productionModel
+        if (Test-ModelComplete $d) { return $d }
+        $setupDir = if ($MsiPath) { Split-Path -Parent $MsiPath } else { '' }
+        $c = @()
+        if ($setupDir) { $c += (Join-Path $setupDir "$productionModel.zip"), (Join-Path $setupDir "VoskModels\$productionModel.zip") }
+        $c += (Join-Path $voskDir "model_package\$productionModel.zip")
+        $z = $c | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+        if (-not $z) { return '' }
+        $e = Install-ModelFromZip $productionModel $z
+        if ($e) { Write-Log "production model from $z failed: $e"; return '' }
+        if (Test-ModelComplete $d) { return $d }
+        return ''
+    }
 
     $useModel = $bundledModel
     if ($selectedReady) {
@@ -288,10 +309,23 @@ try {
             $useModel = [IO.Path]::GetFullPath($prevModel).TrimEnd('\')
             S "  Service model: kept the site's choice $useModel (it is complete)."
         } else {
-            S "  Service model: the previous model $prevModel is missing or incomplete - switched to the bundled $modelName."
+            $prod = Resolve-ProductionModel
+            if ($prod) {
+                $useModel = $prod
+                S "  Service model: the previous model $prevModel is missing or incomplete - switched to the production model $useModel."
+            } else {
+                S "  Service model: the previous model $prevModel is missing or incomplete - switched to the bundled $modelName."
+            }
         }
     } else {
-        S "  Service model: $modelName (bundled backup model)."
+        $prod = Resolve-ProductionModel
+        if ($prod) {
+            $useModel = $prod
+            S "  Service model: $useModel (production model; the service was on the small backup model or had none)."
+            S "    To go back to the backup model: $AppDir\Set-VoskModel.ps1 -Model $modelName"
+        } else {
+            S "  Service model: $modelName (bundled backup model)."
+        }
     }
     switch (Get-GraphKind $useModel) {
         'static' {
@@ -302,6 +336,19 @@ try {
     }
     & $nssm set $ServiceName AppParameters "$useModel $port $extraArgs" | Out-Null
     Write-Log "nssm AppParameters='$useModel $port $extraArgs' (exit $LASTEXITCODE)"
+
+    # 2026-12-23: the service log is set here. The SetLogVoskService cmd chain lost its quoting (cmd /c strips the first
+    # and last quote), so since 18 Dec the service had no log. Rotate at 5 MB while running; nssm never deletes rotated
+    # files (.10 had 665 of them, 1.4 GB): keep the newest 20.
+    $voskLog = Join-Path $voskDir 'vosk_server.log'
+    foreach ($kv in @(@('AppStdout', $voskLog), @('AppStderr', $voskLog), @('AppRotateFiles', '1'),
+                      @('AppRotateOnline', '1'), @('AppRotateBytes', '5242880'))) {
+        & $nssm set $ServiceName $kv[0] $kv[1] | Out-Null
+        if ($LASTEXITCODE -ne 0) { Write-Log "nssm set $($kv[0]) failed (exit $LASTEXITCODE)" }
+    }
+    $old = @(Get-ChildItem -LiteralPath $voskDir -Filter 'vosk_server-*.log' -File -ErrorAction SilentlyContinue |
+             Sort-Object LastWriteTime -Descending | Select-Object -Skip 20)
+    if ($old.Count) { $old | Remove-Item -Force -ErrorAction SilentlyContinue; Write-Log "removed $($old.Count) old rotated vosk_server logs" }
 
     # --- 3. Start the service and check it listens -------------------------------------------------------------
     if (-not (Test-ModelComplete $useModel)) {

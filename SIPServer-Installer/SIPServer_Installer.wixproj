@@ -20,9 +20,17 @@
     <_SingleMSMFile Condition="'$(_FoundMSMFiles)' != ''">$(_FoundMSMFiles.Split('%3B')[0])</_SingleMSMFile>
     <VSRedistDir Condition="'$(_SingleMSMFile)' != ''">$([System.IO.Path]::GetDirectoryName('$(_SingleMSMFile)'))\</VSRedistDir>
   </PropertyGroup>
+  <!-- 2026-12-24 (TODO 5): app-local VC++ runtime from the newest toolset redist (VS 18: 14.5x, the compiler FreeSWITCH and
+       mod_aes67 are built with). VS 18 ships no merge modules, so the merge module above stays the VS 2022 one (System32). -->
+  <PropertyGroup Condition="'$(VCRuntimeCrtDir)' == ''">
+    <_VC145Crt Condition="Exists('C:\Program Files\Microsoft Visual Studio\18\Community\VC\Redist\MSVC\')">$([System.IO.Directory]::GetDirectories("C:\Program Files\Microsoft Visual Studio\18\Community\VC\Redist\MSVC\", "14.*"))</_VC145Crt>
+    <_VC145Dir Condition="'$(_VC145Crt)' != ''">$(_VC145Crt.Split('%3B')[0])\x64\Microsoft.VC145.CRT</_VC145Dir>
+    <VCRuntimeCrtDir Condition="'$(_VC145Dir)' != '' and Exists('$(_VC145Dir)\vcruntime140.dll')">$(_VC145Dir)</VCRuntimeCrtDir>
+  </PropertyGroup>
   <!-- Pass Variables to WiX Compiler -->
   <PropertyGroup>
     <DefineConstants>SIPServerVersion=$(SIPServerAppVersion);MSIVersion=$(SIPServerInstallerVersion);VSRedistDir=$(VSRedistDir)</DefineConstants>
+    <DefineConstants Condition="'$(VCRuntimeCrtDir)' != ''">$(DefineConstants);VCRuntimeCrtDir=$(VCRuntimeCrtDir)</DefineConstants>
   </PropertyGroup>
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|x64' ">
     <OutputPath>bin\$(Platform)\$(Configuration)\</OutputPath>
