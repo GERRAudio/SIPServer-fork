@@ -54,16 +54,18 @@ function Get-MsiProp([string]$path, [string]$prop) {
 # --- 1. Installed SIPServer and its cached package ------------------------------------------------------------
 $installed = @($wi.GetType().InvokeMember('RelatedProducts', 'GetProperty', $null, $wi, @($upgradeCode)))
 foreach ($pc in $installed) {
-    $ver = $wi.GetType().InvokeMember('ProductInfo', 'GetProperty', $null, $wi, @($pc, 'VersionString'))
+    # The installer file name carries the release (1.21, 1.24...); VersionString is the engine version (1.10.17)
+    $ver = ''; try { $ver = $wi.GetType().InvokeMember('ProductInfo', 'GetProperty', $null, $wi, @($pc, 'PackageName')) } catch { }
+    if (-not $ver) { $ver = $wi.GetType().InvokeMember('ProductInfo', 'GetProperty', $null, $wi, @($pc, 'VersionString')) }
     $pkg = ''; try { $pkg = $wi.GetType().InvokeMember('ProductInfo', 'GetProperty', $null, $wi, @($pc, 'LocalPackage')) } catch { }
     $ok = $pkg -and (Test-Path -LiteralPath $pkg) -and ((Get-MsiProp $pkg 'ProductCode') -eq $pc)
-    if ($ok) { Say "Installed: SIPServer $ver - cached setup package OK."; continue }
-    Say "Installed: SIPServer $ver - Windows' cached copy of its setup package is missing or damaged. Repairing it..." Yellow
+    if ($ok) { Say "Installed: SIPServer ($ver) - cached setup package OK."; continue }
+    Say "Installed: SIPServer ($ver) - Windows' cached copy of its setup package is missing or damaged. Repairing it..." Yellow
     # this folder and the package folder around it (e.g. "Only if SIPServer setup fails")
     $match = Get-ChildItem -LiteralPath (Split-Path -Parent $here) -Filter '*.msi' -Recurse -ErrorAction SilentlyContinue |
              Where-Object { (Get-MsiProp $_.FullName 'ProductCode') -eq $pc } | Select-Object -First 1
     if (-not $match) {
-        Stop-Here "the SIPServer $ver setup file that was used to install this server is needed to repair it. Copy that exact MSI into $here and run this again."
+        Stop-Here "the setup file that was used ($ver) to install this server is needed to repair it. Copy that exact MSI into $here and run this again."
     }
     $p = Start-Process msiexec.exe -ArgumentList "/fv `"$($match.FullName)`" /qn /l*v `"$env:TEMP\SIPServer_recache.log`"" -Wait -PassThru
     $pkg = ''; try { $pkg = $wi.GetType().InvokeMember('ProductInfo', 'GetProperty', $null, $wi, @($pc, 'LocalPackage')) } catch { }
