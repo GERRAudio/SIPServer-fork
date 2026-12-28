@@ -17,6 +17,14 @@ Run it as Administrator on the SIPServer/Communicator server (it uses `EngineCom
 `asr_events.log`). It needs Python 3 and the Windows SAPI voices David / Zira. Results are written to
 `C:\ProgramData\GERRAudio\AsrSuite\<timestamp>\` (`summary.txt`, `results.json`).
 
+**Older site configuration (2026-12-28).** An upgrade keeps the site's `vosk.conf.xml`, so before a release also run the
+pause and airlock cases with an old one. The live file is put back at the end; if a run is killed, copy
+`vosk.conf.live.xml` from the results folder back and run `reloadxml`.
+
+```
+python -I asr_pipeline_suite.py --vosk-conf configs\vosk.conf-pre-1.20.xml --only V01,V09,V10,H06,P01-P05
+```
+
 | Group | Cases | What |
 |---|---|---|
 | V | V01-V14 | valid commands: numbers, phrasings, airlock aliases, pre vault, time, no conference / disconnect |

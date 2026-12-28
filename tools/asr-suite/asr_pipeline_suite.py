@@ -218,6 +218,7 @@ CASES = [
     c("C03", "clean-up: no conference", ["no conference"], "leave", None, ["asr_disconnected.wav"]),
 ]
 CLEANUP = ["C01", "C02", "C03"]
+VOSK_CONF = r"C:\inetpub\SIPServer\conf\autoload_configs\vosk.conf.xml"
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -868,6 +869,9 @@ def main():
                     help="hostile site: continuous background babble SNR dB below the speech (e.g. 15 or 8; needs numpy)")
     ap.add_argument("--allow-occupied", action="store_true",
                     help="join conferences that have other members (devtest systems only - the test speech is heard there)")
+    ap.add_argument("--vosk-conf", metavar="FILE",
+                    help="run with this vosk.conf.xml (e.g. configs\\vosk.conf-pre-1.20.xml, as an upgraded site may have); "
+                         "the live file is put back afterwards")
     a = ap.parse_args()
 
     if a.list:
@@ -926,7 +930,15 @@ def main():
         print("Not started: a route to %s is already on an ASR port: %s" % (PORT_NAME, xp0))
         return 2
     results = []
+    live_conf = None
     try:
+        if a.vosk_conf:                              # 2026-12-28: test with an older site file
+            wanted = open(a.vosk_conf, "rb").read()
+            live_conf = open(VOSK_CONF, "rb").read()
+            open(os.path.join(run_dir, "vosk.conf.live.xml"), "wb").write(live_conf)
+            open(VOSK_CONF, "wb").write(wanted)
+            log("vosk.conf.xml = %s (live file saved in %s): %s" % (a.vosk_conf, run_dir, cli("reloadxml").strip()))
+            time.sleep(2)
         for i in order:
             cs = by_id[i]
             if esl.error:
@@ -946,6 +958,9 @@ def main():
             json.dump(results, open(os.path.join(run_dir, "results.json"), "w"), indent=1)
             time.sleep(2)
     finally:
+        if live_conf is not None:
+            open(VOSK_CONF, "wb").write(live_conf)
+            log("live vosk.conf.xml put back: %s" % cli("reloadxml").strip())
         try:
             http("POST", "/api/asrtest/clearstandins")
         except Exception as e:

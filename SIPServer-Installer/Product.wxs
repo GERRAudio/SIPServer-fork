@@ -103,7 +103,7 @@
 				<!-- The former "Overwrite existing configuration files?" box (OVERWRITE_CONFIGS) was not used by any action -->
 				<Control Id="OverwriteAsrDialplanCheckbox" Type="CheckBox" X="25" Y="54" Width="320" Height="17" Property="OVERWRITE_ASRDIALPLAN" CheckBoxValue="1" Text="Overwrite dialplan\00_asr.xml with this version's default" />
 				<Control Id="OverwriteVoskCheckbox" Type="CheckBox" X="25" Y="74" Width="320" Height="17" Property="OVERWRITE_VOSKCONF" CheckBoxValue="1" Text="Overwrite autoload_configs\vosk.conf.xml with this version's default" />
-				<Control Id="OverwriteNote" Type="Text" X="25" Y="94" Width="320" Height="20" NoPrefix="yes" Text="Unticked = the site's file is kept. A replaced file is saved first in [AppRoot]SIPServerConfigBackup." />
+				<Control Id="OverwriteNote" Type="Text" X="25" Y="94" Width="320" Height="20" NoPrefix="yes" Text="Unticked = the site's file is kept (settings missing from vosk.conf.xml are added). A changed file is saved first in [AppRoot]SIPServerConfigBackup." />
 				<Control Id="InstallVoskCheckbox" Type="CheckBox" X="25" Y="116" Width="320" Height="17" Property="INSTALL_VOSK" CheckBoxValue="1" Text="Install the bundled Vosk ASR engine (VoskASR service)" />
 				<Control Id="InstallVoskNote" Type="Text" X="37" Y="132" Width="308" Height="20" NoPrefix="yes" Text="Note: the Vosk engine service is required for ASR to function. An existing local Vosk is always kept (ticked or not); untick only on a new server whose Vosk runs elsewhere." />
 				<!-- Vosk model for the VoskASR service (VOSK_MODEL, Setup-VoskModel.ps1); any folder name can also be given as
@@ -177,7 +177,7 @@
 		     00_asr.xml / vosk.conf.xml choices and the installation summary (InstallUtils\Configure-SIPServerConfig.ps1)
 		     OVERWRITE_ASRDIALPLAN 1 = keep this version's 00_asr.xml (MSI file, replaced by every upgrade);
 		                           empty = the site's previous 00_asr.xml is put back.
-		     OVERWRITE_VOSKCONF    1 = replace vosk.conf.xml with conf_defaults; empty = keep it.
+		     OVERWRITE_VOSKCONF    1 = replace vosk.conf.xml with conf_defaults; empty = keep it and add missing settings.
 		     default.xml (main dialplan, also an MSI file): the site's previous file is always put back (2026-12-14).
 		     Before the old version is removed, the three files are copied to [TempFolder]SIPS_ConfigBackup.
 		     ============================================================ -->

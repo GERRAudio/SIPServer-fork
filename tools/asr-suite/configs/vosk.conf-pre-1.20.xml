@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+ 2026-11-17
+
+- ACTIVE PARAMETERS:
+    * endpoint-silence-ms : Silence duration (ms) before mod_vosk forces speech result.
+    * recognition-words   : Constrained grammar array sent to Vosk server (vosk_recognizer_new_grm).
+    * server-url          : Target WebSocket server IP & port.
+    * return-json         : Payload formatting flag for FreeSWITCH.
+    * auto-reload         : Enables on-the-fly 'reloadxml' updates.
+
+- IGNORED / INFORMATIONAL ONLY:
+    * min-confidence        : Ignored by ASR server. Confidence is enforced downstream in IIS .
+    * speech-complete-timeout: Ignored by mod_vosk (endpoint-silence-ms is used instead).
+    * vad-mode              : Ignored (unsupported by the libvosk C API).
+
+-->
+<configuration name="vosk.conf" description="Vosk ASR Configuration">
+  <settings>
+    <param name="min-confidence" value="0.75"/>
+    <param name="vad-mode" value="3"/>
+    <param name="speech-complete-timeout" value="1500"/>
+    <param name="server-url" value="ws://127.0.0.1:2700"/>
+    <param name="return-json" value="1"/>
+    <param name="auto-reload" value="1"/>
+    <param name="debug-pcm" value="0"/>
+    <param name="endpoint-silence-ms" value="700"/>
+    <!-- Forced-final timeout while the phrase is clearly unfinished: it ends with a tens word ("thirty"), a digit right after
+         a lead word ("conference two"), or a lead word itself. Stops "conference thirty ... six" being cut at "thirty". -->
+    <param name="endpoint-incomplete-ms" value="1800"/>
+    <param name="endpoint-incomplete-words" value="conference channel connect join switch go to with in set volume mic mike ear current"/>
+    <!-- (mod_vosk 2026-12-09b) A partial made only of these words is not speech yet, so it does not start the forced-final
+         timer: the large lgraph model returns "the" on line noise, which ended the listen ~2.6 s after "Ready".
+         Built-in default when this line is missing: the a an uh um ah er hm -->
+    <param name="endpoint-ignore-words" value="the a an uh um ah er hm"/>
+  </settings>
+
+  <!-- CDATA lets us use real double quotes, spaces, and newlines safely -->
+  <grammar><![CDATA[
+    "27", "28", "29", "30", "31", "32", "33", "34", "35", "36",
+    "37", "38", "39", "40", "41", "42", "43", "44", "45", "46",
+    "47", "48", "49", "50", "51", "52", "53", "54", "55", "56",
+    "57", "58", "59", "60", "61", "62", "63", "64", "65", "66",
+    "67", "68", "69", "70", "71", "72", "73", "74", "75", "76",
+    "77", "78", "79", "80", "81", "82", "83", "84", "85", "86",
+    "87", "88", "89", "90", "91", "92", "93", "94", "95", "96",
+    "97", "98", "99",
+    "boost", "cancel", "clear", "conference", "channel",
+    "connect", "connect to", "connect with", "decrease", "disconnect",
+    "down", "eight", "eighty", "exit", "fifty", "five", "forty",
+    "four", "go", "go to", "higher", "in", "increase", "join",
+    "join in", "join with", "leave", "less", "louder", "lower",
+    "mic", "microphone", "mike", "more", "nine", "ninety", "no",
+    "no conference", "none", "one", "pre", "prevault", "pre-vault",
+    "pre vault", "quieter", "raise", "remove", "seven", "seventy",
+    "six", "sixty", "softer", "switch", "switch to", "thirty",
+    "three", "to", "turn", "twenty", "two", "up", "vault", "volume",
+    "with", "set volume", "set ear volume", "set mike volume",
+    "set mic volume", "current time", "what time is it", "time",
+    "operator", "call operator", "call the operator",
+    "get operator", "get the operator", "[unk]"
+  ]]></grammar>
+</configuration>

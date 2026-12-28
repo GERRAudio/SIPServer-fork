@@ -10,7 +10,8 @@
       default.xml    (main dialplan) is an MSI file too: the site's previous file is always put back, so an upgrade
                      never loses the site's dialplan (2026-12-14; before, every upgrade replaced it).
       vosk.conf.xml  is not an MSI file (copied from conf_defaults only when missing).
-                     -OverwriteVosk "1": replaced with this version's default.  Otherwise: left as it is.
+                     -OverwriteVosk "1": replaced with this version's default.  Otherwise: kept, and listening settings /
+                     lead words it does not have yet are added (2026-12-28, Merge-VoskConf); its own values stay.
       aes67.conf.xml -CedarDns dns / direct: puts the CEDAR DNS 8D in or out of the receive path of the ASR and
                      operator endpoints (aes67_asr_input / aes67_op_input); -DnsAddress: the DNS 8D's transmit flow
                      (dns8d_rx_address). "keep" / empty: unchanged. Needs the DNS block (2026-12-18) in the file;
@@ -57,6 +58,56 @@ function Save-ToHistory([string]$source, [string]$rel) {
     $dest = Join-Path $history $rel
     New-Item -ItemType Directory -Path (Split-Path $dest -Parent) -Force | Out-Null
     Copy-Item -LiteralPath $source -Destination $dest -Force
+}
+
+# 2026-12-28: bring a kept vosk.conf.xml up to date. Adds the listening settings (endpoint-*, no-input-timeout-ms) it does not
+# have, and the words missing from its word lists. Values the site has, its server address and its grammar are not changed;
+# comments, line endings and BOM stay. A pre-1.20 file has no "airlock" lead word: "airlock two" was heard as "airlock".
+# Returns the list of changes (empty = up to date); throws, with the file untouched, when either file cannot be read.
+function Merge-VoskConf([string]$live, [string]$default) {
+    $bytes = [IO.File]::ReadAllBytes($live)
+    $bom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+    $text = (New-Object Text.UTF8Encoding($false, $true)).GetString($bytes)
+    if ($bom) { $text = $text.Substring(1) }
+    $nl = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $site = New-Object Xml.XmlDocument; $site.LoadXml($text)
+    $new = New-Object Xml.XmlDocument; $new.Load($default)
+    if (-not $site.SelectSingleNode('/configuration/settings')) { throw 'no <settings> section' }
+    $blank = { param($m) ' ' * $m.Length }
+    $lists = 'endpoint-incomplete-words', 'endpoint-ignore-words', 'endpoint-alias-words'
+    $changes = @(); $missing = @()
+    foreach ($p in $new.SelectNodes('/configuration/settings/param')) {
+        $name = $p.GetAttribute('name')
+        if ($name -notmatch '^(endpoint-|no-input-timeout-ms$)') { continue }
+        $value = $p.GetAttribute('value')
+        $have = $site.SelectSingleNode("/configuration/settings/param[@name='$name']")
+        if (-not $have) {
+            $missing += '    <param name="{0}" value="{1}"/>' -f $name, [Security.SecurityElement]::Escape($value).Replace('&apos;', "'")
+            $changes += "$name added"
+            continue
+        }
+        if ($lists -notcontains $name) { continue }
+        $words = @($have.GetAttribute('value').ToLower() -split '[ ,]+' | Where-Object { $_ })
+        $add = @($value.ToLower() -split '[ ,]+' | Where-Object { $_ -and $words -notcontains $_ } | Select-Object -Unique)
+        if (-not $add.Count) { continue }
+        # comments are blanked (same length) so a commented-out line is never edited
+        $code = [regex]::Replace($text, '(?s)<!--.*?-->', [Text.RegularExpressions.MatchEvaluator]$blank)
+        $m = [regex]::Match($code, '<param\s+name="' + $name + '"\s+value="([^"]*)"')
+        if (-not $m.Success) { throw "$name could not be located in the file" }
+        $text = $text.Insert($m.Groups[1].Index + $m.Groups[1].Length, ' ' + [Security.SecurityElement]::Escape($add -join ' ').Replace('&apos;', "'"))
+        $changes += "${name}: $($add -join ' ')"
+    }
+    if ($missing.Count) {
+        $code = [regex]::Replace($text, '(?s)<!--.*?-->', [Text.RegularExpressions.MatchEvaluator]$blank)
+        $end = [regex]::Match($code, '[ \t]*</settings>')
+        if (-not $end.Success) { throw 'no </settings> in the file' }
+        $text = $text.Insert($end.Index, "    <!-- added by setup $(Get-Date -Format 'yyyy-MM-dd') (not in the site's file) -->$nl" + ($missing -join $nl) + $nl)
+    }
+    if ($changes.Count) {
+        (New-Object Xml.XmlDocument).LoadXml($text)   # never write a file SIPServer cannot read
+        [IO.File]::WriteAllText($live, $text, (New-Object Text.UTF8Encoding($bom)))
+    }
+    return , $changes
 }
 
 # 2026-12-24: CEDAR DNS 8D inline mapping from the direct (matrix) set lines. Standard slot table, as on a new server:
@@ -226,7 +277,23 @@ try {
                 Copy-Item -LiteralPath $voskDefault -Destination $voskLive -Force
                 S "  vosk.conf.xml (ASR engine): REPLACED with this version's default (as selected). Previous file saved."
             } else {
-                S "  vosk.conf.xml (ASR engine): kept unchanged."
+                $voskChanges = @()
+                try {
+                    Save-ToHistory $voskLive $voskRel
+                    $voskChanges = Merge-VoskConf $voskLive $voskDefault
+                    if ($voskChanges.Count) {
+                        S "  vosk.conf.xml (ASR engine): kept, brought up to date (your own values are unchanged). Previous file saved. Added:"
+                        foreach ($c in $voskChanges) { S "    $c" }
+                        Write-Log "vosk.conf.xml: added $($voskChanges -join '; ')"
+                    } else {
+                        Remove-Item -LiteralPath (Join-Path $history $voskRel) -Force -ErrorAction SilentlyContinue
+                        S "  vosk.conf.xml (ASR engine): kept unchanged (up to date)."
+                    }
+                } catch {
+                    S "  vosk.conf.xml (ASR engine): kept unchanged. WARNING - could not check it for missing settings ($($_.Exception.Message))."
+                    S "    Compare it with $voskDefault, or run setup again with 'Overwrite vosk.conf.xml' ticked."
+                    Write-Log "WARN vosk.conf.xml merge: $($_.Exception.Message)"
+                }
             }
         } elseif (Test-Path -LiteralPath $voskLive) {
             S "  vosk.conf.xml (ASR engine): was missing - default provided."

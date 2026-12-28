@@ -21,6 +21,8 @@
              endpoint-incomplete-words, so it is no longer held endpoint-incomplete-ms. The shapes mirror
              Communicator's AsrCommandParser (Up/Down/Reset [mic] headset/volume..., Leave conference...); checked
              with Communicator's parser (tools\asr-parser-tests): no further word turns them into another command.
+ 2026-12-28: the built-in lead words and alias words always count, also when vosk.conf.xml has an older list. A site file from
+             before 1.20 has no "airlock", so "airlock two" was cut to "airlock" after endpoint-silence-ms (700).
  2026-12-15: a decided result (incl. the empty no-input / filler-only "silence") is no longer overwritten by the next
              server message before get_results collects it (the listen ran on to the 60 s hang-up).
  2026-12-14: fillers (endpoint-ignore-words, now also please / okay / thanks / can you / i want to ...) are skipped when
@@ -37,7 +39,7 @@
              listens used the 45 s MaxRequestMs budget (suite case X11). [unk] counts as speech. 0 = off.
  */
 
-static char *version_date = "2026-12-15";
+static char *version_date = "2026-12-28";
 
 #define __PRETTY_FUNCTION__ __func__
 #include <switch.h>
@@ -1549,6 +1551,35 @@ static void set_global_str(char **dst, const char *val)
 	*dst = copy;
 }
 
+/* 2026-12-28: built-in lists. vosk.conf.xml can add words, not take these away: an upgrade keeps the site's file, and an
+   older file without "airlock" cut "airlock two" to "airlock". */
+#define VOSK_BUILTIN_INCOMPLETE_WORDS \
+	"conference channel connect join switch go to with in set volume mic mike microphone headset headsets headphone headphones earpiece reset turn what call get no ear current airlock air lock pre conferences twenty thirty forty fifty sixty seventy eighty ninety"
+#define VOSK_BUILTIN_ALIAS_WORDS "airlock lock"
+
+/* Add the built-in words missing from the configured list (" w1 w2 ", padded with spaces, lower case) */
+static void add_builtin_words(char **list, const char *builtin, const char *name)
+{
+	char buf[512], key[72], added[512] = "", *tok, *save = NULL;
+
+	if (!*list) set_global_str(list, " ");
+	switch_copy_string(buf, builtin, sizeof(buf));
+	for (tok = strtok_s(buf, " ", &save); tok; tok = strtok_s(NULL, " ", &save)) {
+		char *joined;
+		switch_snprintf(key, sizeof(key), " %s ", tok);
+		if (!*list || strstr(*list, key)) continue;
+		joined = switch_mprintf("%s%s ", *list, tok);
+		if (!joined) continue;
+		set_global_str(list, joined);
+		switch_safe_free(joined);
+		switch_snprintf(added + strlen(added), sizeof(added) - strlen(added), " %s", tok);
+	}
+	if (*added) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
+						  "mod_vosk: %s in vosk.conf.xml is missing or from an older version; built-in words added:%s\n", name, added);
+	}
+}
+
 static switch_status_t load_config(void)
 {
 	char *cf = "vosk.conf";
@@ -1607,15 +1638,12 @@ done:
 	if (!globals.server_url) set_global_str(&globals.server_url, "ws://127.0.0.1:2700");
 	if (globals.endpoint_silence_ms <= 0) { globals.endpoint_silence_ms = 400; }
 	if (globals.endpoint_incomplete_ms <= 0) { globals.endpoint_incomplete_ms = 1800; }
-	if (!globals.endpoint_incomplete_words) {
-		set_global_str(&globals.endpoint_incomplete_words,
-					   " conference channel connect join switch go to with in set volume mic mike ear current ");
-	}
+	add_builtin_words(&globals.endpoint_incomplete_words, VOSK_BUILTIN_INCOMPLETE_WORDS, "endpoint-incomplete-words");
 	if (!globals.endpoint_ignore_words) {
 		/* fillers the large models return on noise; none is a command on its own */
 		set_global_str(&globals.endpoint_ignore_words, " the a an uh um ah er hm please now okay ok thanks thank you hey hi hello so just can could would will i want like i'd take me put on let's yes yeah sure well right ");
 	}
-	if (!globals.endpoint_alias_words) { set_global_str(&globals.endpoint_alias_words, " airlock lock "); }
+	add_builtin_words(&globals.endpoint_alias_words, VOSK_BUILTIN_ALIAS_WORDS, "endpoint-alias-words");
 	/* no-input-timeout-ms: missing = 11000 (the 10 s listen window + 1 s); an explicit 0 turns it off */
 	if (globals.no_input_timeout_ms < 0) globals.no_input_timeout_ms = 11000;
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
